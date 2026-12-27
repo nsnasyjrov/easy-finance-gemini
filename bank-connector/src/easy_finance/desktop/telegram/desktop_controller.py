@@ -632,7 +632,7 @@ class TelegramDesktopController:
         self, kind: NotificationKind, *, text: str | None = None,
         notification_key: int | None = None, sync_run_id: str | None = None,
         balance_sync_id: str | None = None, bank_auth_episode: str | None = None,
-        new_sync_state: bool = False,
+        new_sync_state: bool = False, sync_outcome: str | None = None,
     ) -> bool:
         """Never perform network I/O on the UI or scheduler thread.
 
@@ -703,6 +703,7 @@ class TelegramDesktopController:
                         text=text or NOTIFICATION_MESSAGES[kind], bindings=bindings,
                         reasons=reasons, digest=digest, with_balance=with_balance,
                         balance_run_id=balance_sync_id, new_state=new_sync_state,
+                        sync_outcome=sync_outcome,
                     )
                     if event_to_deliver is None:
                         return True

@@ -104,7 +104,7 @@ def test_identical_partial_sync_is_suppressed_until_content_or_state_changes(tmp
             binding, run_id=run, kind=NotificationKind.SYNC_FAILED.value,
             text="ℹ️ Синхронизация частичная\nСчета · 10/15", bindings={}, reasons={},
             digest=digest, with_balance=True, balance_run_id=run + "-balance",
-            new_state=new_state,
+            new_state=new_state, sync_outcome="partial",
         )
 
     first = enqueue("first")

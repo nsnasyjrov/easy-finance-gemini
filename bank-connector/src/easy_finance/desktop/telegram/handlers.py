@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
 from easy_finance.account_targets import PRIORITY_ACCOUNTS
-from easy_finance.desktop.sync_scheduler import SyncMode
+from easy_finance.desktop.sync_scheduler import SYNC_INTERVAL_PRESETS, SyncMode
 from easy_finance.desktop.telegram.activity import (
     ActivityRecorder,
     TelegramEventReason,
@@ -38,6 +38,11 @@ class OperationalSnapshot:
     last_sync_at: datetime | None
     last_sync_outcome: str | None
     last_sync_notice: str | None = None
+    scheduler_state: str | None = None
+    sync_mode: SyncMode | None = None
+    sync_interval_seconds: int | None = None
+    sync_paused: bool = False
+    next_sync_at: datetime | None = None
 
 
 class OperationalStatusProvider(Protocol):
@@ -74,6 +79,26 @@ _SYNC_LABELS = {
     "auth_required": "Требуется авторизация",
     "skipped": "Пропущена",
 }
+_MODE_LABELS = {
+    SyncMode.SCHEDULED: "По расписанию",
+    SyncMode.HYBRID: "Гибридный",
+    SyncMode.ON_DEMAND: "По запросу",
+    SyncMode.MANUAL: "Только вручную",
+}
+_SCHEDULER_LABELS = {
+    "waiting": "Ожидание", "idle": "Готов", "running": "Выполняется",
+    "paused": "На паузе", "waiting_access": "Ожидает локального допуска",
+    "AUTH_REQUIRED": "Требуется вход в банк", "blocked": "Заблокирован после ошибки",
+}
+_INTERVAL_LABELS = dict(zip(
+    SYNC_INTERVAL_PRESETS, ("15 мин", "30 мин", "1 ч", "2 ч", "6 ч", "12 ч", "24 ч"), strict=True,
+))
+
+
+def _interval_label(seconds: int | None) -> str:
+    if seconds is None:
+        return "не задан"
+    return _INTERVAL_LABELS.get(seconds, f"{seconds // 60} мин")
 
 
 class TelegramCommandService:
@@ -260,6 +285,49 @@ class TelegramCommandService:
         if action == "menu":
             return TelegramReply("Easy Finance — главное меню", True)
         parts = action.split(":")
+        if parts[:2] == ["v1", "sync"]:
+            if parts == ["v1", "sync", "refresh"]:
+                try:
+                    accepted = self._request_sync is not None and self._request_sync()
+                except (OSError, ValueError):
+                    return self._sync_view(message="Не удалось запросить синхронизацию.")
+                status = self._status_provider.snapshot()
+                if accepted:
+                    message = "Запрос синхронизации принят."
+                elif status.scheduler_state == "AUTH_REQUIRED":
+                    message = "Требуется вход в банк в Desktop."
+                elif status.sync_mode not in {SyncMode.HYBRID, SyncMode.ON_DEMAND}:
+                    message = "Текущий режим не поддерживает запуск из Telegram."
+                else:
+                    message = "Синхронизация уже выполняется или ожидает запуска."
+                return self._sync_view(message=message)
+            if parts == ["v1", "sync", "intervals"]:
+                return self._sync_intervals_view()
+            if len(parts) == 5 and parts[2] == "interval":
+                if not all(p.isascii() and p.isdigit() and len(p) <= 6 for p in parts[3:]):
+                    return None
+                if self._sync_preferences is None or self._set_sync_preferences is None:
+                    return self._sync_view(message="Настройки синхронизации недоступны.")
+                try:
+                    mode, interval, _ = self._sync_preferences()
+                    expected, new_interval = map(int, parts[3:])
+                    if interval != expected or new_interval not in SYNC_INTERVAL_PRESETS:
+                        return self._sync_view(message="Кнопка устарела. Настройки обновлены.")
+                    self._set_sync_preferences(mode, new_interval)
+                except (OSError, ValueError):
+                    return self._sync_view(message="Не удалось сохранить интервал.")
+                return self._sync_view(message="Интервал сохранён.")
+            if len(parts) == 4 and parts[2] == "pause" and parts[3] in {"on", "off"}:
+                if self._sync_preferences is None or self._set_sync_paused is None:
+                    return self._sync_view(message="Управление паузой недоступно.")
+                try:
+                    _, _, paused = self._sync_preferences()
+                    if paused != (parts[3] == "on"):
+                        return self._sync_view(message="Кнопка устарела. Настройки обновлены.")
+                    self._set_sync_paused(not paused)
+                except (OSError, ValueError):
+                    return self._sync_view(message="Не удалось сохранить паузу.")
+                return self._sync_view()
         if len(parts) == 3 and parts[:2] == ["v1", "p"]:
             target = next(
                 (item for item in PRIORITY_ACCOUNTS if item.key == parts[2]), None
@@ -366,7 +434,8 @@ class TelegramCommandService:
                 else:
                     expected_interval = int(parts[3])
                     new_interval = int(parts[4])
-                    if interval != expected_interval or new_interval not in {300, 900, 1800, 3600}:
+                    if (interval != expected_interval
+                            or new_interval not in (300, *SYNC_INTERVAL_PRESETS[:3])):
                         return self._settings_view(stale=True)
                     new_mode = mode
                 self._set_sync_preferences(new_mode, new_interval)
@@ -460,26 +529,80 @@ class TelegramCommandService:
                 sender_chat_id=sender_chat_id,
             )
         if action in {"sync", "access"}:
+            if action == "sync":
+                return self._sync_view()
             try:
                 status = self._status_provider.snapshot()
             except Exception:
                 return TelegramReply("Состояние компонентов временно недоступно.", show_menu=True)
-            if action == "access":
-                return TelegramReply(
-                    "Локальный допуск: " + _ACCESS_LABELS.get(status.access_state, "Неизвестно"),
-                    show_menu=True,
-                )
-            if status.last_sync_at is None:
-                return TelegramReply("Синхронизаций пока нет.", show_menu=True)
-            outcome = _SYNC_LABELS.get(status.last_sync_outcome or "", "Неизвестно")
-            timestamp = self._local_time(status.last_sync_at)
             return TelegramReply(
-                f"🔄 Последняя синхронизация\n{timestamp} · {outcome}"
-                + (f"\n{status.last_sync_notice}" if status.last_sync_notice else ""),
+                "Локальный допуск: " + _ACCESS_LABELS.get(status.access_state, "Неизвестно"),
                 show_menu=True,
-                section="sync",
             )
         return None
+
+    def _sync_view(self, *, message: str | None = None) -> TelegramReply:
+        try:
+            status = self._status_provider.snapshot()
+        except Exception:
+            return TelegramReply("Состояние синхронизации временно недоступно.", True, "sync")
+        mode, interval, paused = status.sync_mode, status.sync_interval_seconds, status.sync_paused
+        if (mode is None or interval is None) and self._sync_preferences is not None:
+            try:
+                mode, interval, paused = self._sync_preferences()
+            except (OSError, ValueError):
+                pass
+        state = status.scheduler_state
+        if state == "running":
+            next_run = "выполняется сейчас"
+        elif paused or state == "paused":
+            next_run = "на паузе"
+        elif state == "AUTH_REQUIRED":
+            next_run = "требуется вход в банк"
+        elif state == "blocked":
+            next_run = "заблокирован после ошибки"
+        elif mode in {SyncMode.MANUAL, SyncMode.ON_DEMAND}:
+            next_run = "только вручную"
+        elif status.next_sync_at is None:
+            next_run = "не запланирован"
+        else:
+            zone = self._finance.zone if self._finance else None
+            next_run = status.next_sync_at.astimezone(zone).strftime("%d.%m %H:%M")
+        last = "пока нет данных"
+        if status.last_sync_at is not None:
+            last = (f"{self._local_time(status.last_sync_at)} · "
+                    f"{_SYNC_LABELS.get(status.last_sync_outcome or '', 'Неизвестно')}")
+        mode_label = _MODE_LABELS[mode] if mode is not None else "неизвестен"
+        lines = ["🔄 Синхронизация", f"Режим: {mode_label}",
+                 f"Интервал: {_interval_label(interval)}",
+                 f"Планировщик: {_SCHEDULER_LABELS.get(state or '', 'неизвестно')}",
+                 f"Следующий запуск: {next_run}", f"Последняя синхронизация: {last}"]
+        if status.last_sync_notice:
+            lines.append(status.last_sync_notice)
+        if message:
+            lines.insert(0, message + "\n")
+        buttons = (("▶️ Запустить сейчас", "v1:sync:refresh"),
+                   (f"⏱ Интервал: {_interval_label(interval)}", "v1:sync:intervals"),
+                   ("▶️ Продолжить" if paused else "⏸ Пауза",
+                    f"v1:sync:pause:{'on' if paused else 'off'}"))
+        return TelegramReply("\n".join(lines), True, "sync", settings_buttons=buttons)
+
+    def _sync_intervals_view(self) -> TelegramReply:
+        interval = self._status_provider.snapshot().sync_interval_seconds
+        if self._sync_preferences is not None:
+            try:
+                _, interval, _ = self._sync_preferences()
+            except (OSError, ValueError):
+                return TelegramReply("Настройки синхронизации недоступны.", True, "sync_intervals")
+        if interval is None:
+            return TelegramReply("Интервал неизвестен.", True, "sync_intervals")
+        buttons = tuple(
+            (f"{'✓ ' if seconds == interval else ''}{_interval_label(seconds)}",
+             f"v1:sync:interval:{interval}:{seconds}")
+            for seconds in SYNC_INTERVAL_PRESETS
+        )
+        return TelegramReply(f"⏱ Интервал синхронизации\nТекущий: {_interval_label(interval)}",
+                             True, "sync_intervals", settings_buttons=buttons)
 
     def _settings_view(self, *, stale: bool = False) -> TelegramReply:
         if self._sync_preferences is None or self._set_sync_preferences is None:
@@ -492,12 +615,7 @@ class TelegramCommandService:
             mode, interval, paused = self._sync_preferences()
         except (OSError, ValueError):
             return TelegramReply("Настройки синхронизации временно недоступны.", True, "settings")
-        mode_labels = {
-            SyncMode.SCHEDULED: "По расписанию",
-            SyncMode.HYBRID: "Гибридный",
-            SyncMode.ON_DEMAND: "По запросу",
-            SyncMode.MANUAL: "Только вручную",
-        }
+        mode_labels = _MODE_LABELS
         lines = [
             "⚙️ Настройки интеграций",
             f"Синхронизация: {mode_labels[mode]}",
@@ -523,7 +641,7 @@ class TelegramCommandService:
                     f"v1:s:mode:{mode.value}:{option.value}",
                 )
             )
-        for seconds in (300, 900, 1800, 3600):
+        for seconds in (300, *SYNC_INTERVAL_PRESETS[:3]):
             buttons.append(
                 (
                     f"Интервал {seconds // 60} мин.",
@@ -684,11 +802,12 @@ def build_router(service: TelegramCommandService) -> Router:
                 InlineKeyboardButton(text=label[:64], callback_data=callback)
                 for label, callback in reply.priority_account_buttons
             ])
-        if reply.section == "settings" and reply.settings_buttons:
-            for index in range(0, len(reply.settings_buttons), 2):
+        if reply.section in {"settings", "sync", "sync_intervals"} and reply.settings_buttons:
+            width = 1 if reply.section == "sync" else 2
+            for index in range(0, len(reply.settings_buttons), width):
                 rows.append([
                     InlineKeyboardButton(text=label[:64], callback_data=callback)
-                    for label, callback in reply.settings_buttons[index:index + 2]
+                    for label, callback in reply.settings_buttons[index:index + width]
                 ])
         if reply.previous:
             rows.append(
@@ -707,12 +826,10 @@ def build_router(service: TelegramCommandService) -> Router:
                     )
                 ]
             )
-        rows.append(
-            [
-                InlineKeyboardButton(text="Назад", callback_data="menu"),
-                InlineKeyboardButton(text="Меню", callback_data="menu"),
-            ]
-        )
+        if reply.section == "sync_intervals":
+            rows.append([InlineKeyboardButton(text="◀️ Назад", callback_data="v1:sync:0")])
+        else:
+            rows.append([InlineKeyboardButton(text="◀️ В меню", callback_data="menu")])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     async def reply_to_message(message: Message, command: str) -> None:

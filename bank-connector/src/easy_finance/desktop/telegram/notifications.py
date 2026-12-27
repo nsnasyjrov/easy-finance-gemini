@@ -92,7 +92,7 @@ class OperationalNotifications:
         self._run_id: str | None = None
         self._authorized = False
         self._pending: deque[
-            tuple[NotificationKind, str | None, str | None, str | None]
+            tuple[NotificationKind, str | None, str | None, str | None, str | None]
         ] = deque(maxlen=32)
         self._sequence = 0
         self._mcp_ready: bool | None = None
@@ -110,7 +110,7 @@ class OperationalNotifications:
         """Return whether a sustained Telegram outage should be reported locally."""
         current = monotonic() if now is None else now
         if self._mcp_ready is True and mcp_ready is False:
-            self._pending.append((NotificationKind.MCP, None, None, None))
+            self._pending.append((NotificationKind.MCP, None, None, None, None))
         if mcp_ready is not None:
             self._mcp_ready = mcp_ready
         if self._telegram_was_healthy and not telegram_healthy:
@@ -121,7 +121,7 @@ class OperationalNotifications:
                 self._last_telegram_recovery is None
                 or current - self._last_telegram_recovery >= 1800
             ):
-                self._pending.append((NotificationKind.TELEGRAM, None, None, None))
+                self._pending.append((NotificationKind.TELEGRAM, None, None, None, None))
                 self._last_telegram_recovery = current
             self._telegram_down_since = None
             self._telegram_disconnect_notified = False
@@ -134,7 +134,7 @@ class OperationalNotifications:
         )
 
     def confirm_telegram_disconnect(self) -> None:
-        """Call only after the local disconnect notification was displayed."""
+        """Record a sustained outage independently of local notification delivery."""
         if self._telegram_down_since is not None:
             self._telegram_disconnect_notified = True
 
@@ -162,10 +162,10 @@ class OperationalNotifications:
                     self._pending.append((
                         kind, telegram_sync_notice(
                             outcome, summary if isinstance(summary, dict) else None
-                        ), run_id, balance_sync_id,
+                        ), run_id, balance_sync_id, outcome,
                     ))
             if self._authorized and not authorized:
-                self._pending.append((NotificationKind.ACCESS_CLOSED, None, None, None))
+                self._pending.append((NotificationKind.ACCESS_CLOSED, None, None, None, None))
         self._initialized = True
         self._run_id = run_id
         self._last_sync_outcome = outcome if isinstance(outcome, str) else None
@@ -187,6 +187,9 @@ class OperationalNotifications:
     def balance_sync_id(self) -> str | None:
         """Stored persistence run ID of the queued event, when the run was saved."""
         return self._pending[0][3] if self._pending else None
+
+    def sync_outcome(self) -> str | None:
+        return self._pending[0][4] if self._pending else None
 
     def acknowledge(self) -> None:
         if self._pending:

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from typing import Protocol
 
+from easy_finance.desktop.sync_scheduler import SchedulerSnapshot
 from easy_finance.desktop.telegram.activity import TelegramActivityEvent
 from easy_finance.desktop.telegram.handlers import OperationalSnapshot
 
@@ -58,3 +60,11 @@ class CachedOperationalStatusProvider:
     def update(self, snapshot: OperationalSnapshot) -> None:
         with self._lock:
             self._snapshot = snapshot
+
+    def update_scheduler(self, scheduler: SchedulerSnapshot) -> None:
+        with self._lock:
+            self._snapshot = replace(
+                self._snapshot, scheduler_state=scheduler.state, sync_mode=scheduler.mode,
+                sync_interval_seconds=scheduler.interval_seconds, sync_paused=scheduler.paused,
+                next_sync_at=scheduler.next_scheduled_sync_at,
+            )

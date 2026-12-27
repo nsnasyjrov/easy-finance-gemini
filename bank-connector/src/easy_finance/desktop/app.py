@@ -507,6 +507,7 @@ class DesktopApplication:
         self.access = AccessManager(
             self.coordinator, initialize=self.settings.access_control_enabled()
         )
+        self.telegram_status_provider = CachedOperationalStatusProvider()
         self.scheduler = AutonomousSyncScheduler(
             sync_action=self._scheduled_sync,
             access_allowed=self._scheduler_access_allowed,
@@ -528,31 +529,15 @@ class DesktopApplication:
         self._telegram_notifications = OperationalNotifications()
         self._last_telegram_binding = self.settings.telegram_owner_binding()
         self._last_bank_auth_episode: str | None = None
-        self.telegram_status_provider = CachedOperationalStatusProvider()
-        def telegram_sync_preferences() -> tuple[SyncMode, int, bool]:
-            return (
-                self.settings.sync_mode(),
-                self.settings.sync_interval_seconds(),
-                self.settings.automatic_sync_paused(),
-            )
-
-        def set_telegram_sync_preferences(mode: SyncMode, interval_seconds: int) -> None:
-            self.settings.set_sync(mode, interval_seconds)
-            self.scheduler.configure(mode, interval_seconds)
-
-        def set_telegram_sync_paused(paused: bool) -> None:
-            self.settings.set_automatic_sync_paused(paused)
-            self.scheduler.set_paused(paused)
-
         self.telegram = TelegramDesktopController(
             settings=self.settings,
             credentials=self.credentials,
             coordinator=self.coordinator,
             status_provider=self.telegram_status_provider,
             database=self.database,
-            sync_preferences=telegram_sync_preferences,
-            set_sync_preferences=set_telegram_sync_preferences,
-            set_sync_paused=set_telegram_sync_paused,
+            sync_preferences=self._telegram_sync_preferences,
+            set_sync_preferences=self._set_telegram_sync_preferences,
+            set_sync_paused=self._set_telegram_sync_paused,
             request_sync=self._request_telegram_sync,
         )
         self.icon: pystray.Icon | None = None
@@ -588,12 +573,27 @@ class DesktopApplication:
         self._sync_result: dict[str, object] | None = None
         self._runtime_events_path = self.database.parent / "desktop-runtime-events.json"
 
+    def _telegram_sync_preferences(self) -> tuple[SyncMode, int, bool]:
+        return (self.settings.sync_mode(), self.settings.sync_interval_seconds(),
+                self.settings.automatic_sync_paused())
+
+    def _set_telegram_sync_preferences(self, mode: SyncMode, interval_seconds: int) -> None:
+        self.settings.set_sync(mode, interval_seconds)
+        self.scheduler.configure(mode, interval_seconds)
+        self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
+
+    def _set_telegram_sync_paused(self, paused: bool) -> None:
+        self.settings.set_automatic_sync_paused(paused)
+        self.scheduler.set_paused(paused)
+        self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
+
     def _scheduler_access_allowed(self) -> bool:
         if not self.settings.access_control_enabled():
             return not self.settings.automatic_sync_paused()
         status = self.access.status()
         access_state = getattr(status.state, "value", status.state)
         cached_status = self.telegram_status_provider.snapshot()
+        scheduler = self.scheduler.snapshot()
         self.telegram_status_provider.update(OperationalSnapshot(
             desktop_running=cached_status.desktop_running,
             mcp_ready=cached_status.mcp_ready,
@@ -603,6 +603,12 @@ class DesktopApplication:
             ),
             last_sync_at=cached_status.last_sync_at,
             last_sync_outcome=cached_status.last_sync_outcome,
+            last_sync_notice=cached_status.last_sync_notice,
+            scheduler_state=scheduler.state,
+            sync_mode=scheduler.mode,
+            sync_interval_seconds=scheduler.interval_seconds,
+            sync_paused=scheduler.paused,
+            next_sync_at=scheduler.next_scheduled_sync_at,
         ))
         if status.reason_code == "coordinator_busy":
             raise CoordinatorBusy("sync coordination is temporarily busy")
@@ -611,6 +617,7 @@ class DesktopApplication:
         return status.pass_access_on and not self.settings.automatic_sync_paused()
 
     def _scheduler_state_changed(self, status: SchedulerStatus) -> None:
+        self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
         try:
             self.coordinator.set_scheduler(
                 status.state,
@@ -858,6 +865,7 @@ class DesktopApplication:
             "success", "partial", "failed", "auth_required",
         }:
             outcome = None
+        scheduler = self.scheduler.snapshot()
         self.telegram_status_provider.update(OperationalSnapshot(
             desktop_running=not self._closed,
             mcp_ready=mcp_ready,
@@ -869,6 +877,11 @@ class DesktopApplication:
                 sync_notice(coordinator_state["last_sync_notice"])
                 if isinstance(coordinator_state.get("last_sync_notice"), dict) else None
             ),
+            scheduler_state=scheduler.state,
+            sync_mode=scheduler.mode,
+            sync_interval_seconds=scheduler.interval_seconds,
+            sync_paused=scheduler.paused,
+            next_sync_at=scheduler.next_scheduled_sync_at,
         ))
     def _refresh_telegram_status(self) -> None:
         """Render current snapshots on Tk; this method performs no I/O or joins."""
@@ -1176,9 +1189,14 @@ class DesktopApplication:
         self._launch_sync_thread()
 
     def _request_telegram_sync(self) -> bool:
-        # A user-requested retry may release a blocked scheduler once.
-        self.scheduler.clear_blocked()
-        return self.scheduler.request_sync()
+        accepted = self.scheduler.request_sync(clear_blocked=True)
+        self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
+        return accepted
+
+    def _report_telegram_outage(self) -> None:
+        # A failed or disabled desktop toast must not hide a later recovery.
+        self._telegram_notifications.confirm_telegram_disconnect()
+        self._try_notify("Связь Telegram потеряна.")
 
     def _scheduled_sync(self) -> bool | str:
         grant_id = ""
@@ -1262,8 +1280,8 @@ class DesktopApplication:
                 mcp_ready=self.telegram_status_provider.snapshot().mcp_ready,
                 telegram_healthy=self.telegram.worker.snapshot().is_healthy(),
             )
-            if telegram_outage and self._try_notify("Связь Telegram потеряна."):
-                self._telegram_notifications.confirm_telegram_disconnect()
+            if telegram_outage:
+                self._report_telegram_outage()
             self._telegram_notifications.dispatch_next(
                 enabled=self.settings.telegram_notification_enabled,
                 available=self.telegram.can_notify_bank_auth,
@@ -1276,6 +1294,7 @@ class DesktopApplication:
                     sync_run_id=self._telegram_notifications.sync_run_id(),
                     balance_sync_id=self._telegram_notifications.balance_sync_id(),
                     new_sync_state=self._telegram_notifications.sync_state_changed(),
+                    sync_outcome=self._telegram_notifications.sync_outcome(),
                 ),
             )
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):

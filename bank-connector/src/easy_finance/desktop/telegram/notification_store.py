@@ -53,7 +53,6 @@ def _fingerprints(value: str | None) -> dict[str, str]:
 class NotificationStore:
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._history_seeded_owner: str | None = None
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,11 +70,25 @@ class NotificationStore:
         db.execute("""CREATE TABLE IF NOT EXISTS telegram_delivery_meta (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT NOT NULL,
             baseline REAL NOT NULL, last_success REAL, last_reason TEXT,
-            blocked_until REAL NOT NULL DEFAULT 0)""")
+            blocked_until REAL NOT NULL DEFAULT 0, history_seeded_owner TEXT)""")
         db.execute("""CREATE TABLE IF NOT EXISTS telegram_delivery (
             owner TEXT NOT NULL, event TEXT NOT NULL, state TEXT NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL DEFAULT 0,
             reason TEXT, PRIMARY KEY(owner,event))""")
+        def has_seeded_owner_column() -> bool:
+            return any(row["name"] == "history_seeded_owner" for row in
+                       db.execute("PRAGMA table_info(telegram_delivery_meta)"))
+
+        if not has_seeded_owner_column():
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if not has_seeded_owner_column():
+                    db.execute("ALTER TABLE telegram_delivery_meta "
+                               "ADD COLUMN history_seeded_owner TEXT")
+                    # Previously skipped history proves that this owner was already seeded.
+                    db.execute("UPDATE telegram_delivery_meta SET history_seeded_owner=owner "
+                               "WHERE EXISTS (SELECT 1 FROM telegram_delivery d "
+                               "WHERE d.owner=telegram_delivery_meta.owner AND d.state='skipped')")
         db.execute("""CREATE TABLE IF NOT EXISTS telegram_balance_state (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner TEXT NOT NULL,
             sync_id TEXT, fingerprint TEXT, event TEXT)""")
@@ -119,6 +132,7 @@ class NotificationStore:
         self, binding: tuple[int, int], *, run_id: str, kind: str, text: str,
         bindings: dict[str, str], reasons: dict[str, str], digest: str | None,
         with_balance: bool, balance_run_id: str | None = None, new_state: bool = False,
+        sync_outcome: str | None = None,
     ) -> str | None:
         """``run_id`` identifies the event; ``balance_run_id`` names the stored snapshot."""
         owner = _key(f"{binding[0]}:{binding[1]}")
@@ -156,13 +170,14 @@ class NotificationStore:
                 digest = None
                 bindings, reasons = {}, {}
                 balance_run_id = None
-            if not new_state and "Синхронизация частичная" in text:
+            if not new_state and sync_outcome == "partial":
                 previous = db.execute("""SELECT p.kind,p.text,p.digest,d.state
                     FROM telegram_sync_payload p JOIN telegram_delivery d
                     ON d.owner=p.owner AND d.event=p.event
                     WHERE p.owner=? ORDER BY p.rowid DESC LIMIT 1""", (owner,)).fetchone()
                 if (
-                    previous and previous["kind"] == kind and previous["text"] == text
+                    previous and previous["kind"] == kind
+                    and previous["text"].partition("\n")[2] == text.partition("\n")[2]
                     and previous["digest"] == digest
                     and previous["state"] in {"pending", "sending", "sent", "unknown"}
                 ):
@@ -342,7 +357,6 @@ class NotificationStore:
             meta = db.execute("SELECT * FROM telegram_delivery_meta WHERE singleton=1").fetchone()
             reset = meta is None or meta["owner"] != owner
             if reset:
-                self._history_seeded_owner = None
                 db.execute(
                     "UPDATE telegram_delivery SET state='cancelled', reason='owner_changed' "
                     "WHERE state='pending'"
@@ -352,7 +366,7 @@ class NotificationStore:
                     "(singleton,owner,baseline,last_success,last_reason) VALUES (1,?,?,NULL,NULL) "
                     "ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner, "
                     "baseline=excluded.baseline, last_success=NULL, last_reason=NULL, "
-                    "blocked_until=0",
+                    "blocked_until=0, history_seeded_owner=NULL",
                     (owner, now),
                 )
             baseline = now if reset else float(meta["baseline"])
@@ -380,7 +394,7 @@ class NotificationStore:
                         not reset
                         and bool(owner)
                         and operation.status == "booked"
-                        and (not old_history or self._history_seeded_owner == owner)
+                        and (not old_history or meta["history_seeded_owner"] == owner)
                         and enabled(operation)
                     )
                     state = "pending" if eligible else "skipped"
@@ -401,7 +415,8 @@ class NotificationStore:
                     elif existing[1] <= now:
                         candidates[event] = operation
             if saw_operations:
-                self._history_seeded_owner = owner
+                db.execute("UPDATE telegram_delivery_meta SET history_seeded_owner=? "
+                           "WHERE singleton=1 AND owner=?", (owner, owner))
             blocked_until = db.execute(
                 "SELECT blocked_until FROM telegram_delivery_meta WHERE singleton=1"
             ).fetchone()[0]

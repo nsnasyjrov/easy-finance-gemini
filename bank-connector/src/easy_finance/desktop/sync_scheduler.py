@@ -12,6 +12,7 @@ from typing import NamedTuple
 from easy_finance.desktop.sync_coordinator import CoordinatorBusy, CoordinatorStateUnavailable
 
 DEFAULT_SYNC_INTERVAL_SECONDS = 23 * 60
+SYNC_INTERVAL_PRESETS = (900, 1800, 3600, 7200, 21600, 43200, 86400)
 
 
 class SyncMode(StrEnum):
@@ -24,6 +25,14 @@ class SyncMode(StrEnum):
 class SchedulerStatus(NamedTuple):
     state: str
     reason: str | None = None
+
+
+class SchedulerSnapshot(NamedTuple):
+    state: str
+    mode: SyncMode
+    interval_seconds: int
+    paused: bool
+    next_scheduled_sync_at: datetime
 
 
 class AutonomousSyncScheduler:
@@ -51,7 +60,8 @@ class AutonomousSyncScheduler:
         self._running = False
         self._closed = False
         self._paused = False
-        self._lock = threading.Lock()
+        # The access check may read a snapshot while run_due holds the lock.
+        self._lock = threading.RLock()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -68,6 +78,8 @@ class AutonomousSyncScheduler:
     def set_paused(self, paused: bool) -> None:
         with self._lock:
             self._paused = paused
+            if not paused and self.state == "paused":
+                self.state = "waiting"
         self._wake.set()
 
     def _emit(self, status: SchedulerStatus) -> None:
@@ -80,16 +92,29 @@ class AutonomousSyncScheduler:
     def wake(self) -> None:
         self._wake.set()
 
-    def request_sync(self) -> bool:
-        if self.mode not in {SyncMode.HYBRID, SyncMode.ON_DEMAND}:
-            return False
+    def snapshot(self) -> SchedulerSnapshot:
+        """Return a consistent, read-only view without starting any work."""
+        with self._lock:
+            return SchedulerSnapshot(
+                self.state, self.mode, self.interval_seconds, self._paused,
+                self.next_scheduled_sync_at,
+            )
+
+    def request_sync(self, *, clear_blocked: bool = False) -> bool:
         with self._lock:
             if (
-                self._closed or self._running or self._pending
-                or self.state in {"blocked", "AUTH_REQUIRED"}
+                self.mode not in {SyncMode.HYBRID, SyncMode.ON_DEMAND}
+                or self._closed or self._running or self._pending
+                or self.state == "AUTH_REQUIRED"
+                or (self.state == "blocked" and not clear_blocked)
             ):
                 return False
+            was_blocked = self.state == "blocked"
+            if was_blocked:
+                self.state = "idle"
             self._pending = True
+        if was_blocked:
+            self._emit(SchedulerStatus("idle"))
         self._wake.set()
         return True
 
@@ -215,10 +240,13 @@ class AutonomousSyncScheduler:
 
     def _run(self) -> None:
         while not self._closed:
-            timeout = (
-                1.0 if self.state == "waiting_access" and self._pending else
-                max(0.1, self.next_scheduled_sync_at.timestamp() - self.clock())
-            )
+            with self._lock:
+                scheduled = self.mode in {SyncMode.SCHEDULED, SyncMode.HYBRID}
+                timeout = (
+                    1.0 if self.state == "waiting_access" and self._pending else
+                    max(0.1, self.next_scheduled_sync_at.timestamp() - self.clock())
+                    if scheduled else None
+                )
             self._wake.wait(timeout)
             self._wake.clear()
             if self._closed:
@@ -230,8 +258,8 @@ class AutonomousSyncScheduler:
             self.run_due(now=now)
 
     def request_scheduled(self) -> None:
-        if self.mode in {SyncMode.SCHEDULED, SyncMode.HYBRID}:
-            with self._lock:
+        with self._lock:
+            if self.mode in {SyncMode.SCHEDULED, SyncMode.HYBRID} and not self._closed:
                 self._pending = True
 
     def close(self) -> None:

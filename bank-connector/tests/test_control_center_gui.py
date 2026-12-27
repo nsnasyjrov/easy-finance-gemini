@@ -15,7 +15,7 @@ from easy_finance.desktop.access_manager import AccessState
 from easy_finance.desktop.mcp_connection_guard import McpConnectionGuard
 from easy_finance.desktop.settings import DesktopSettings
 from easy_finance.desktop.sync_coordinator import CoordinatorBusy
-from easy_finance.desktop.sync_scheduler import SyncMode
+from easy_finance.desktop.sync_scheduler import AutonomousSyncScheduler, SyncMode
 from easy_finance.desktop.telegram.desktop_adapter import CachedOperationalStatusProvider
 from easy_finance.desktop.telegram.handlers import OperationalSnapshot
 from easy_finance.desktop.telegram.runtime import TelegramSnapshot, TelegramState
@@ -407,6 +407,9 @@ def test_telegram_health_probe_runs_outside_tk_thread() -> None:
     app._telegram_status_probe_thread = None
     app.telegram = SimpleNamespace(reconcile_bot_identity=lambda: None)
     app.telegram_status_provider = CachedOperationalStatusProvider()
+    app.scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: True, access_allowed=lambda: True, mode=SyncMode.HYBRID,
+    )
     app.access = SimpleNamespace(status=lambda: SimpleNamespace(
         state=AccessState.LOCKED,
         pass_access_on=False,
