@@ -1,0 +1,29 @@
+{
+  "payload": [
+    {
+      "operationDate": "synthetic-date-one",
+      "amount": {
+        "value": 12.34,
+        "currency": {"code": 643}
+      },
+      "available_balance": 0,
+      "credit_debt": null,
+      "customerName": "synthetic-private-name",
+      "sessionToken": "synthetic-secret-token",
+      "account_id": "synthetic-account-id",
+      "00000000-0000-4000-8000-000000000001": {"memo": "synthetic-dynamic-value"}
+    },
+    {
+      "amount": {
+        "value": 3,
+        "currency": {"code": 840}
+      },
+      "available_balance": 15.01,
+      "credit_debt": 0,
+      "customerName": "another-synthetic-name",
+      "sessionToken": "another-synthetic-secret",
+      "account_id": "another-synthetic-account-id",
+      "00000000-0000-4000-8000-000000000002": {"memo": "another-dynamic-value"}
+    }
+  ]
+}

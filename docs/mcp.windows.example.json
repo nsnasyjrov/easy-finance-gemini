@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "easy-finance": {
+      "command": "C:\\Users\\<USER>\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\<BUILD_ID>\\Scripts\\easy-finance.exe",
+      "args": ["mcp"],
+      "cwd": "C:\\Users\\<USER>\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\<BUILD_ID>"
+    }
+  }
+}

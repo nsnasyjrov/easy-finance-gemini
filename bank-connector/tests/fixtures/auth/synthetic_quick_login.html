@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Synthetic quick login</title>
+<form>
+  <input data-quick-code-index="0" inputmode="numeric" maxlength="1" autocomplete="one-time-code">
+  <input data-quick-code-index="1" inputmode="numeric" maxlength="1" hidden disabled>
+  <input data-quick-code-index="2" inputmode="numeric" maxlength="1" hidden disabled>
+  <input data-quick-code-index="3" inputmode="numeric" maxlength="1" hidden disabled>
+  <button type="submit" hidden>Continue</button>
+</form>
+<p data-auth-error="invalid_credentials" hidden>Invalid test code</p>
+<p data-auth-challenge="required" hidden>Additional test challenge</p>
+<p data-authenticated="true" hidden>Signed in</p>
+<script>
+(() => {
+  const fields = [...document.querySelectorAll("[data-quick-code-index]")];
+  const error = document.querySelector('[data-auth-error="invalid_credentials"]');
+  const challenge = document.querySelector('[data-auth-challenge="required"]');
+  const signedIn = document.querySelector('[data-authenticated="true"]');
+  const stuck = new URLSearchParams(location.search).has("stuck");
+  const extraCheck = new URLSearchParams(location.search).has("challenge");
+  fields.forEach((field, index) => field.addEventListener("input", () => {
+    field.value = field.value.replace(/\D/g, "").slice(-1);
+    if (!field.value || stuck) return;
+    const next = fields[index + 1];
+    if (next) {
+      next.hidden = false;
+      next.disabled = false;
+      next.focus();
+      return;
+    }
+    if (extraCheck) {
+      challenge.hidden = false;
+      return;
+    }
+    if (fields.map(item => item.value).join("") === "2468") {
+      signedIn.hidden = false;
+    } else {
+      error.hidden = false;
+    }
+  }));
+})();
+</script>
+</html>

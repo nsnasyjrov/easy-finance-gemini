@@ -1,0 +1,18 @@
+{
+  "payload": [
+    {
+      "operation_id": {
+        "value": "synthetic-operation-001"
+      },
+      "account_id": "synthetic-account-001",
+      "amount": {
+        "currency": {
+          "code": 643
+        },
+        "value": 125.25
+      },
+      "direction": "IN",
+      "status": "COMPLETED"
+    }
+  ]
+}

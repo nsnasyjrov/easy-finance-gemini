@@ -1,0 +1,58 @@
+{
+  "payload": [
+    {
+      "operation_id": {
+        "value": "synthetic-operation-123456789"
+      },
+      "operationId": "synthetic-operationId-4444",
+      "id": "synthetic-other-id-999999",
+      "operationTime": {
+        "milliseconds": 946684800000
+      },
+      "account": "synthetic-account-0000000000001234",
+      "accountId": "synthetic-other-account-987654321",
+      "accountAmount": {
+        "value": 400.25,
+        "currency": {
+          "strCode": "USD"
+        }
+      },
+      "amount": {
+        "value": 100.25,
+        "currency": {
+          "strCode": "RUB"
+        }
+      },
+      "description": "Synthetic shop 0000000000001234",
+      "type": "SYNTHETIC_TYPE",
+      "status": "SYNTHETIC_STATUS",
+      "categoryInfo": {
+        "name": "Synthetic category"
+      },
+      "cashbackAmount": {
+        "value": 0.3
+      },
+      "brand": {
+        "name": "Synthetic brand"
+      }
+    },
+    {
+      "operation_id": {
+        "value": "synthetic-operation-missing-values"
+      },
+      "operationTime": {
+        "milliseconds": 946771200000
+      },
+      "account": "synthetic-account-0000000000001234",
+      "amount": {
+        "value": 0,
+        "currency": {
+          "strCode": "RUB"
+        }
+      },
+      "description": "Synthetic zero amount",
+      "type": "SYNTHETIC_OTHER_TYPE",
+      "status": "SYNTHETIC_OTHER_STATUS"
+    }
+  ]
+}

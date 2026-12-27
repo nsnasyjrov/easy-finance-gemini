@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "easy-finance-connector"
+version = "0.1.0"
+description = "Local-first personal finance connector scaffold"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.7,<3",
+  "typer>=0.12,<1",
+  "playwright>=1.45,<2",
+  "mcp>=1.30,<2",
+  "keyring>=25,<27",
+  "pystray>=0.19,<1",
+  "Pillow>=11,<13",
+  "psutil>=6,<8",
+  "openpyxl>=3.1,<4",
+  "pdfplumber>=0.11.9,<0.11.11",
+  "tzdata>=2024.1",
+  "aiogram==3.34.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8,<9",
+  "ruff>=0.8,<1",
+  "mypy>=1.10,<2",
+  "types-psutil>=5.9,<8",
+]
+
+[project.scripts]
+easy-finance = "easy_finance.cli:app"
+
+[project.gui-scripts]
+easy-finance-desktop = "easy_finance.desktop.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["easy_finance"]
+

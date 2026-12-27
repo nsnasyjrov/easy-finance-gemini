@@ -1,0 +1,81 @@
+{
+  "payload": [
+    {
+      "id": "synthetic-account-0000000000001234",
+      "name": "Synthetic account",
+      "accountType": "SYNTHETIC",
+      "currency": {
+        "code": 643,
+        "strCode": "RUB"
+      },
+      "availableBalance": {
+        "value": 300.25,
+        "currency": {
+          "strCode": "RUB"
+        }
+      },
+      "moneyAmount": {
+        "value": 350.25,
+        "currency": {
+          "code": 643,
+          "strCode": "RUB"
+        }
+      },
+      "debtAmount": {
+        "value": 225.25
+      },
+      "debtBalance": {
+        "value": 275.25
+      },
+      "creditLimit": {
+        "value": 375.25
+      },
+      "currentMinimalPayment": {
+        "value": 150.25
+      },
+      "nextPaymentAmount": {
+        "value": 175.25
+      },
+      "nextPaymentDate": {
+        "milliseconds": 946684800000
+      },
+      "gracePeriodEndDate": {
+        "milliseconds": 946857600000
+      },
+      "remainingPaymentsCount": 12,
+      "pastDueDebt": {
+        "value": 3.5
+      },
+      "goalAmount": {
+        "value": 425.25
+      }
+    },
+    {
+      "id": "synthetic-account-with-missing-amounts",
+      "name": "Synthetic account with missing values",
+      "accountType": "SYNTHETIC",
+      "currency": {
+        "code": 840,
+        "strCode": "USD"
+      }
+    },
+    {
+      "id": "synthetic-account-negative-debt-112233445566",
+      "name": "Synthetic credit product",
+      "accountType": "SYNTHETIC_CREDIT",
+      "currency": {
+        "code": 643,
+        "strCode": "RUB"
+      },
+      "debtAmount": {
+        "value": -200.25
+      },
+      "debtBalance": {
+        "value": -250.25
+      },
+      "creditLimit": {
+        "value": -325.25
+      }
+    }
+  ]
+}
