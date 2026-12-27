@@ -112,6 +112,8 @@ class SQLiteRepository:
                     available_currency TEXT,
                     money_amount TEXT,
                     money_currency TEXT,
+                    own_funds TEXT,
+                    own_funds_currency TEXT,
                     as_of TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS credit_snapshots (
@@ -238,6 +240,17 @@ class SQLiteRepository:
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (6, ?)",
                     (datetime.now(UTC).isoformat(),),
                 )
+            balance_columns = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(balance_snapshots)")
+            }
+            for name in ("own_funds", "own_funds_currency"):
+                if name not in balance_columns:
+                    connection.execute(f"ALTER TABLE balance_snapshots ADD COLUMN {name} TEXT")
+            connection.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (8, ?)",
+                (datetime.now(UTC).isoformat(),),
+            )
             credit_columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(credit_snapshots)")
@@ -950,8 +963,8 @@ class SQLiteRepository:
                     (id, dedupe_key, account_id, bank_operation_id, occurred_at, amount,
                      currency, direction, category, description, status,
                      is_internal_transfer, imported_at, account_amount, account_currency,
-                     cashback_amount, operation_type, identity_fingerprint)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     cashback_amount, operation_type, identity_fingerprint, identity_uncertain)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(dedupe_key) DO UPDATE SET
                     status=CASE WHEN excluded.status='' THEN transactions.status
                                 ELSE excluded.status END,
@@ -962,6 +975,8 @@ class SQLiteRepository:
                     cashback_amount=COALESCE(excluded.cashback_amount,
                                              transactions.cashback_amount),
                     operation_type=COALESCE(excluded.operation_type, transactions.operation_type),
+                    identity_uncertain=MAX(transactions.identity_uncertain,
+                                           excluded.identity_uncertain),
                     imported_at=excluded.imported_at""",
                     tuple(
                         transaction[name]
@@ -985,16 +1000,16 @@ class SQLiteRepository:
                             "operation_type",
                             "identity_fingerprint",
                         )
-                    ),
+                    ) + (transaction.get("identity_uncertain", 0),),
                 )
             for snapshot in balances:
                 connection.execute(
                     """INSERT INTO balance_snapshots
                     (id, sync_run_id, account_id, available_balance, available_currency,
-                     money_amount, money_currency, as_of)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                     money_amount, money_currency, own_funds, own_funds_currency, as_of)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     tuple(
-                        snapshot[name]
+                        snapshot.get(name)
                         for name in (
                             "id",
                             "sync_run_id",
@@ -1003,6 +1018,8 @@ class SQLiteRepository:
                             "available_currency",
                             "money_amount",
                             "money_currency",
+                            "own_funds",
+                            "own_funds_currency",
                             "as_of",
                         )
                     ),
@@ -1404,6 +1421,32 @@ class SQLiteRepository:
             "latest_credit_snapshots": [dict(row) for row in credits],
         }
 
+    def balance_rows_for_sync(self, sync_id: str) -> tuple[list[dict[str, Any]], bool] | None:
+        """Read this run's balances and report account-data completeness separately."""
+        with closing(self._connect()) as connection, connection:
+            run = connection.execute(
+                "SELECT status, accounts_complete FROM sync_runs WHERE id=?", (sync_id,)
+            ).fetchone()
+            if run is None:
+                return None
+            columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(balance_snapshots)")
+            }
+            own = "b.own_funds" if "own_funds" in columns else "NULL AS own_funds"
+            currency = (
+                "b.own_funds_currency" if "own_funds_currency" in columns
+                else "NULL AS own_funds_currency"
+            )
+            rows = connection.execute(
+                f"""SELECT b.account_id, a.institution_id, a.account_number_masked,
+                b.available_balance, b.available_currency, b.money_amount, b.money_currency,
+                {own}, {currency}, b.as_of
+                FROM balance_snapshots b JOIN accounts a ON a.id=b.account_id
+                WHERE b.sync_run_id=? ORDER BY b.account_id""", (sync_id,)
+            ).fetchall()
+            account_data_incomplete = run["accounts_complete"] != 1
+            return [dict(row) for row in rows], account_data_incomplete
+
     def latest_balance_snapshots(
         self, *, institution_id: InstitutionId | None = None
     ) -> list[dict[str, Any]]:
@@ -1419,6 +1462,17 @@ class SQLiteRepository:
             params = (institution_id.value,)
         query += " ORDER BY a.name, b.account_id"
         with closing(self._connect()) as connection, connection:
+            columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(balance_snapshots)")
+            }
+            own = "b.own_funds" if "own_funds" in columns else "NULL AS own_funds"
+            currency = (
+                "b.own_funds_currency" if "own_funds_currency" in columns
+                else "NULL AS own_funds_currency"
+            )
+            query = query.replace(
+                "SELECT b.account_id", f"SELECT {own}, {currency}, b.account_id", 1
+            )
             rows = connection.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 

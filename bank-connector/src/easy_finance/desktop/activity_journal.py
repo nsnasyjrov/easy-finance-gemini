@@ -11,12 +11,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from easy_finance.auth.browser_diagnostics import NAVIGATION_CATEGORIES
+
 _EVENT_TYPES = {
-    "telegram_bank_auth_sent", "telegram_bank_auth_failed",
+    "mcp_region_blocked", "mcp_connection_checked",
     "refresh_requested", "refresh_rejected", "sync_started", "sync_completed",
     "sync_partial", "sync_failed", "auth_required", "session_abandoned",
     "scheduled_skipped", "mcp_handler_completed", "access_granted", "access_renewed",
     "access_expired", "access_revoked", "access_reset", "access_error",
+    "telegram_bank_auth_sent", "telegram_bank_auth_failed",
+    "telegram_notification_sent", "telegram_notification_failed",
+    "telegram_sync_notification",
+    "telegram_balance_data_incomplete",
+    "sync_browser_diagnostic",
     "telegram_started", "telegram_connected", "telegram_retry", "telegram_stopped",
     "telegram_failed", "telegram_owner_denied", "telegram_pairing_requested",
     "telegram_pairing_accepted", "telegram_pairing_rejected",
@@ -26,6 +33,7 @@ _STATUSES = {
     "accepted", "rejected", "started", "success", "partial", "failed",
     "required", "abandoned", "skipped", "completed", "expired", "revoked", "reset",
     "retrying", "stopped",
+    "queued", "sent", "suppressed",
 }
 _ACTIONS = {
     "get_accounts", "get_balances", "get_transactions", "get_cashflow", "get_debts",
@@ -33,6 +41,12 @@ _ACTIONS = {
     "get_sync_status", "request_data_refresh", "get_refresh_status",
 }
 _REASONS = {
+    "disabled", "quiet_hours", "access_unavailable", "worker_unavailable",
+    "sync_failed_notification", "sync_success_notification",
+    "unsupported_country_region_territory", "connection_check_succeeded",
+    "connection_check_failed", "tunnel_stop_failed",
+    "tunnel_not_owned", "tunnel_start_failed", "connection_check_cancelled",
+    "control_plane_poll_timeout",
     "awaiting_local_confirmation", "local_permission_disabled",
     "sync_mode_does_not_allow_mcp_refresh", "already_running", "rate_limited",
     "user_paused", "local_access_required", "auth_required", "operations_saved",
@@ -50,7 +64,10 @@ _REASONS = {
     "polling_stopped", "worker_error", "worker_start_failed", "mutex_unavailable",
     "owner_unbound", "challenge_invalid", "challenge_expired", "attempts_exhausted",
     "user_approval_required",
+    "balance_missing_currency", "balance_missing_amount", "balance_unavailable",
+    "priority_account_not_found", "priority_account_ambiguous", "priority_account_binding_invalid",
 }
+_REASONS.update(f"navigation_{category}" for category in NAVIGATION_CATEGORIES)
 DEFAULT_RETENTION_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 _WRITE_LOCK = threading.Lock()
@@ -161,6 +178,16 @@ class ActivityJournal:
     ) -> str | None:
         if event_type not in _EVENT_TYPES or source not in _SOURCES or status not in _STATUSES:
             return None
+        if event_type == "telegram_sync_notification":
+            if source != "telegram" or status not in {"queued", "sent", "failed", "suppressed"}:
+                return None
+            allowed = {"disabled", "quiet_hours", "access_unavailable", "owner_unbound",
+                       "worker_unavailable"}
+            if status == "suppressed" and reason not in allowed:
+                return None
+            reason = reason if status == "suppressed" and reason in allowed else None
+            request_id = run_id = action = build_id = access_id = access_expires_at = None
+            duration_ms = None
         if reason not in _REASONS:
             reason = None
         now = self.clock()

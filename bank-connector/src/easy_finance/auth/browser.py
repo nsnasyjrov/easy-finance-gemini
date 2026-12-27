@@ -1,5 +1,6 @@
 """Manual sign-in using an isolated, persistent Playwright profile."""
 
+import hashlib
 import os
 import re
 import secrets
@@ -287,6 +288,22 @@ def local_profile_status() -> SessionStatus:
         return SessionStatus.UNKNOWN
     except (OSError, ProfileOwnershipError):
         return SessionStatus.UNKNOWN
+
+
+def browser_runtime_metadata(executable: object, *, headless: bool) -> dict[str, str]:
+    """Compare local paths without logging usernames or reading profile contents."""
+    def reference(path: str) -> str:
+        normalized = os.path.normcase(os.path.abspath(path))
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+    metadata = {
+        "engine": "firefox",
+        "mode": "headless" if headless else "headful",
+        "profile_ref": reference(str(browser_profile_dir())),
+    }
+    if isinstance(executable, str) and executable:
+        metadata["executable_ref"] = reference(executable)
+    return metadata
 
 
 @contextmanager

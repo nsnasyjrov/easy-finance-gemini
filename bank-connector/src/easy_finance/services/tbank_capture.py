@@ -13,6 +13,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, cast
 from urllib.parse import urljoin, urlsplit
 
+from easy_finance.account_targets import PRIORITY_ACCOUNTS
+from easy_finance.auth.browser_diagnostics import navigation_error_category
 from easy_finance.auth.policy import AuthorizationPolicy, AuthorizationSource
 from easy_finance.build_info import get_build_info
 from easy_finance.models import (
@@ -114,6 +116,8 @@ class CapturedAccount:
     next_payment_currency: str | None = None
     past_due_debt_currency: str | None = None
     goal_amount_currency: str | None = None
+    own_funds: Decimal | None = None
+    own_funds_currency: str | None = None
 
 
 @dataclass(frozen=True)
@@ -634,13 +638,14 @@ def _normalise_currency(value: object | None) -> str | None:
     if not text or not re.fullmatch(r"(?:[A-Za-z]{3}|[0-9]{3})", text):
         return None
     normalised = text.upper()
-    return {
+    numeric_codes = {
         "643": "RUB",
         "840": "USD",
         "978": "EUR",
         "156": "CNY",
         "985": "PLN",
-    }.get(normalised, normalised)
+    }
+    return numeric_codes.get(normalised) if normalised.isdigit() else normalised
 
 
 def _parse_time(value: object | None) -> datetime | None:
@@ -734,7 +739,7 @@ def _safe_operation_description(operation: CapturedOperation) -> str | None:
 
 
 def _account_rows(
-    payload: dict[str, object],
+    payload: dict[str, object], *, missing_currency_candidates: dict[str, int] | None = None,
 ) -> tuple[list[CapturedAccount], int, int, dict[str, int]]:
     collection = payload.get("payload")
     if not isinstance(collection, list):
@@ -763,11 +768,14 @@ def _account_rows(
             money_amount_value = _field(item, "moneyAmount")
             money_amount = _optional_money(item, "moneyAmount")
             money_amount_currency = _currency({}, money_amount_value)
-            currency = (
-                _currency(item)
-                or money_amount_currency
-                or _currency({}, amount_value)
-            )
+            try:
+                own_value = _field(item, "ownFunds", "ownBalance")
+                own_funds = _money(own_value)
+                own_currency = _currency({}, own_value) if own_funds is not None else None
+            except CapturePayloadError:
+                own_funds, own_currency = None, None
+            # A monetary field may have a different denomination from the account.
+            currency = _currency(item)
             missing_fields = []
             if account_id is None:
                 missing_fields.append("missing_or_invalid_id")
@@ -778,6 +786,13 @@ def _account_rows(
             if currency is None:
                 missing_fields.append("missing_currency")
             if missing_fields:
+                if ("missing_currency" in missing_fields and missing_currency_candidates is not None
+                        and account_id is not None):
+                    for target in PRIORITY_ACCOUNTS:
+                        if name == target.name and account_type == target.account_type:
+                            missing_currency_candidates[target.key] = (
+                                missing_currency_candidates.get(target.key, 0) + 1
+                            )
                 incomplete_rows += 1
                 for category in missing_fields:
                     reject(category)
@@ -807,7 +822,7 @@ def _account_rows(
                 BalanceSnapshot(
                     account_id=account.id,
                     amount=amount,
-                    currency=currency,
+                    currency=_currency({}, amount_value) or currency,
                     as_of=captured_at,
                 )
                 if amount is not None
@@ -837,6 +852,8 @@ def _account_rows(
                     debt_currency=debt_currency,
                     money_amount=money_amount,
                     money_amount_currency=money_amount_currency,
+                    own_funds=own_funds,
+                    own_funds_currency=own_currency,
                     debt_amount=debt_amount,
                     debt_balance=debt_balance,
                     credit_limit=credit_limit,
@@ -1111,6 +1128,7 @@ class TBankCapture:
         self.account_payload_rows = 0
         self.account_missing_balance_rows = 0
         self.account_rejection_counts: dict[str, int] = {}
+        self.priority_currency_candidates: dict[str, int] = {}
         self.history_has_more = False
         self.stopped = False
         self._stop_message: str | None = None
@@ -1292,12 +1310,14 @@ class TBankCapture:
                     )
                 return
             if endpoint == "accounts":
+                candidates: dict[str, int] = {}
                 (
                     self.accounts,
                     invalid_rows,
                     missing_balances,
                     rejection_counts,
-                ) = _account_rows(payload)
+                ) = _account_rows(payload, missing_currency_candidates=candidates)
+                self.priority_currency_candidates = candidates
                 self.account_invalid_rows = invalid_rows
                 self.account_rejection_counts = rejection_counts
                 account_rows = payload.get("payload")
@@ -1565,6 +1585,9 @@ class TBankCapture:
                 ),
                 "rows_received": self.account_payload_rows,
                 "parsed_accounts": len(self.accounts),
+                "unconfirmed_currency_candidates_by_target": dict(
+                    self.priority_currency_candidates
+                ),
                 "items": accounts,
             },
             "balances": {
@@ -1760,6 +1783,7 @@ def capture_with_browser(
             return
         _guard_browser_request(route, blocked_requests)
 
+    browser_runtime: dict[str, str] = {}
     browser_stage = "start_playwright"
     try:
         if automated and on_notice is not None:
@@ -1768,6 +1792,12 @@ def capture_with_browser(
             browser_stage = "launch_firefox_context"
             headless = automated and not anonymous and uses_background_browser(
                 authorization_policy, authorization_source
+            )
+            from easy_finance.auth.browser import browser_runtime_metadata
+
+            browser_runtime = browser_runtime_metadata(
+                getattr(getattr(playwright, "firefox", None), "executable_path", None),
+                headless=headless,
             )
             with persistent_firefox_context(playwright, headless=headless) as context:
                 capture.sync_lifecycle.browser_session_state = "open"
@@ -1935,6 +1965,8 @@ def capture_with_browser(
             "stage", error.stage if isinstance(error, BrowserUnavailable) else browser_stage
         )
         diagnostic["exception_category"] = category
+        if browser_stage in {"open_sync_login", "open_bank_homepage"}:
+            diagnostic["navigation_error"] = navigation_error_category(error)
         capture.browser_diagnostic = diagnostic
         cleanup_category = getattr(error, "context_close_category", None)
         if isinstance(error, BrowserUnavailable) and error.cleanup_category:
@@ -1958,6 +1990,7 @@ def capture_with_browser(
         if on_notice is not None:
             on_notice("Browser capture failed; safe stage and category were saved.")
     summary = capture.schema_summary() if schema_only else capture.summary()
+    summary["browser_runtime"] = browser_runtime
     build = get_build_info()
     summary["runtime_build"] = {
         "package_version": build.package_version,

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from easy_finance.desktop.sync_scheduler import SyncMode
 from easy_finance.desktop.telegram.activity import (
     TelegramEventReason,
     TelegramEventStatus,
@@ -25,6 +26,7 @@ from easy_finance.desktop.telegram.handlers import (
     send_with_rate_limit_retry,
 )
 from easy_finance.desktop.telegram.instance import token_mutex_name
+from easy_finance.desktop.telegram.notifications import NotificationKind
 from easy_finance.desktop.telegram.pairing import PairingManager, PairingResult
 from easy_finance.desktop.telegram.policy import HEALTH_TTL_SECONDS
 from easy_finance.desktop.telegram.polling import run_polling_loop
@@ -1000,3 +1002,226 @@ def test_unprocessable_update_retries_with_backoff_then_skips_and_continues() ->
     assert offsets == [None, None, None, 43]
     assert "handler_error" in reasons
     assert "update_skipped" in reasons
+
+
+
+def test_owner_can_read_and_change_only_non_sensitive_notification_preferences() -> None:
+    states = {
+        NotificationKind.BALANCE: True,
+        NotificationKind.SYNC_SUCCESS: False,
+        NotificationKind.SYNC_FAILED: True,
+        NotificationKind.PURCHASE: True,
+        NotificationKind.INCOMING: True,
+        NotificationKind.TRANSFER: True,
+        NotificationKind.REFUND: True,
+        NotificationKind.TECHNICAL: False,
+        NotificationKind.MCP: True,
+        NotificationKind.TELEGRAM: True,
+        NotificationKind.BANK_AUTH: True,
+    }
+    writes: list[tuple[NotificationKind, bool]] = []
+
+    def set_notification(kind: NotificationKind, enabled: bool) -> None:
+        writes.append((kind, enabled))
+        states[kind] = enabled
+
+    class StatusProvider:
+        def snapshot(self) -> OperationalSnapshot:
+            return OperationalSnapshot(True, True, "LOCKED", None, None, None)
+
+    service = TelegramCommandService(
+        pairing=PairingManager(owner_id=7, owner_bot_id=70),
+        status_provider=StatusProvider(),
+        notification_states=lambda: tuple(states.items()),
+        set_notification=set_notification,
+    )
+    reply = service.handle_callback(
+        "v1:notifications:0",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert reply is not None
+    assert len(reply.notification_buttons) == 10
+    assert all("bank_auth" not in callback for _, callback in reply.notification_buttons)
+
+    callback = reply.notification_buttons[0][1]
+    denied = service.handle_callback(
+        callback, chat_type="private", chat_id=8, user_id=8, bot_id=70
+    )
+    assert denied is None
+    assert writes == []
+
+    changed = service.handle_callback(
+        callback, chat_type="private", chat_id=7, user_id=7, bot_id=70
+    )
+    assert changed is not None
+    assert writes == [(NotificationKind.BALANCE, False)]
+    assert states[NotificationKind.BALANCE] is False
+
+
+def test_notification_toggle_rejects_stale_and_invalid_callbacks() -> None:
+    states = {NotificationKind.BALANCE: True}
+    writes: list[tuple[NotificationKind, bool]] = []
+
+    def set_notification(kind: NotificationKind, enabled: bool) -> None:
+        writes.append((kind, enabled))
+        states[kind] = enabled
+
+    class StatusProvider:
+        def snapshot(self) -> OperationalSnapshot:
+            return OperationalSnapshot(True, True, "LOCKED", None, None, None)
+
+    service = TelegramCommandService(
+        pairing=PairingManager(owner_id=7, owner_bot_id=70),
+        status_provider=StatusProvider(),
+        notification_states=lambda: tuple(states.items()),
+        set_notification=set_notification,
+    )
+    stale = service.handle_callback(
+        "v1:n:balance:off:on",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert stale is not None and "устарела" in stale.text
+    assert writes == []
+
+    invalid = service.handle_callback(
+        "v1:n:bank_auth:on:off",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert invalid is None
+    assert writes == []
+
+
+
+def test_owner_can_pause_change_safe_sync_preferences_and_request_refresh() -> None:
+    config = {"mode": SyncMode.HYBRID, "interval": 900, "paused": False}
+    applied: list[tuple[SyncMode, int]] = []
+    pause_calls: list[bool] = []
+    refresh_requests: list[bool] = []
+
+    class StatusProvider:
+        def snapshot(self) -> OperationalSnapshot:
+            return OperationalSnapshot(True, True, "LOCKED", None, None, None)
+
+    def set_sync_preferences(mode: SyncMode, interval: int) -> None:
+        config["mode"] = mode
+        config["interval"] = interval
+        applied.append((mode, interval))
+
+    def set_paused(paused: bool) -> None:
+        config["paused"] = paused
+        pause_calls.append(paused)
+
+    def request_sync() -> bool:
+        refresh_requests.append(True)
+        return True
+
+    service = TelegramCommandService(
+        pairing=PairingManager(owner_id=7, owner_bot_id=70),
+        status_provider=StatusProvider(),
+        sync_preferences=lambda: (
+            config["mode"],
+            config["interval"],
+            config["paused"],
+        ),
+        set_sync_preferences=set_sync_preferences,
+        set_sync_paused=set_paused,
+        request_sync=request_sync,
+    )
+    view = service.handle_callback(
+        "v1:settings:0",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert view is not None
+    assert view.section == "settings"
+    assert len(view.settings_buttons) == 10
+
+    changed = service.handle_callback(
+        "v1:s:mode:hybrid:on_demand",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert changed is not None
+    assert applied == [(SyncMode.ON_DEMAND, 900)]
+
+    changed = service.handle_callback(
+        "v1:s:interval:900:1800",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert changed is not None
+    assert applied[-1] == (SyncMode.ON_DEMAND, 1800)
+
+    changed = service.handle_callback(
+        "v1:s:pause:off:on",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert changed is not None
+    assert pause_calls == [True]
+
+    changed = service.handle_callback(
+        "v1:s:refresh",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert changed is not None and "принят" in changed.text
+    assert refresh_requests == [True]
+
+
+def test_sync_settings_reject_stale_and_unapproved_interval_callbacks() -> None:
+    config = {"mode": SyncMode.SCHEDULED, "interval": 900, "paused": False}
+    applied: list[tuple[SyncMode, int]] = []
+
+    class StatusProvider:
+        def snapshot(self) -> OperationalSnapshot:
+            return OperationalSnapshot(True, True, "LOCKED", None, None, None)
+
+    service = TelegramCommandService(
+        pairing=PairingManager(owner_id=7, owner_bot_id=70),
+        status_provider=StatusProvider(),
+        sync_preferences=lambda: (
+            config["mode"],
+            config["interval"],
+            config["paused"],
+        ),
+        set_sync_preferences=lambda mode, interval: applied.append((mode, interval)),
+        set_sync_paused=lambda _paused: None,
+        request_sync=lambda: False,
+    )
+    stale = service.handle_callback(
+        "v1:s:mode:hybrid:on_demand",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert stale is not None and "устарела" in stale.text
+    invalid_interval = service.handle_callback(
+        "v1:s:interval:900:86400",
+        chat_type="private",
+        chat_id=7,
+        user_id=7,
+        bot_id=70,
+    )
+    assert invalid_interval is not None
+    assert applied == []

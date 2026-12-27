@@ -14,15 +14,17 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psutil
 
+from easy_finance.auth.browser_diagnostics import safe_browser_diagnostic
 from easy_finance.desktop.activity_journal import ActivityJournal
 from easy_finance.desktop.bank_auth_notifications import (
     bank_auth_episode_id,
     update_bank_auth_episode,
 )
+from easy_finance.desktop.sync_summary import sync_summary_data, telegram_summary_data
 
 DEFAULT_TTL_SECONDS = 300
 DEFAULT_REQUEST_COOLDOWN_SECONDS = 300
@@ -37,7 +39,9 @@ _SAFE_ERROR_CODES = {
     "accounts_response_timeout", "operations_response_timeout",
     "accounts_manual_navigation_cancelled", "operations_manual_navigation_cancelled",
     "accounts_navigation_unavailable",
-    "browser_error", "accounts_not_captured", "operations_not_captured",
+    "browser_error", "browser_timeout", "browser_target_closed", "browser_playwright_error",
+    "browser_os_error", "browser_unexpected_error", "accounts_not_captured",
+    "operations_not_captured",
     "local_capture_error",
 }
 _SAFE_STAGES = {
@@ -109,6 +113,23 @@ _AUTH_DIAGNOSTIC_VALUES = {
     },
 }
 _SAFE_PERFORMANCE_KEYS = {"data_normalization", "sqlite_transaction"}
+
+
+def _safe_browser_runtime(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for key, allowed in (("engine", {"firefox"}), ("mode", {"headless", "headful"})):
+        item = value.get(key)
+        if isinstance(item, str) and item in allowed:
+            result[key] = item
+    for key in ("profile_ref", "executable_ref"):
+        item = value.get(key)
+        if isinstance(item, str) and len(item) == 16 and all(
+            char in "0123456789abcdef" for char in item
+        ):
+            result[key] = item
+    return result
 
 
 def _safe_performance_timings(value: object) -> dict[str, float]:
@@ -334,7 +355,9 @@ class LocalSyncCoordinator:
             access_expires_at=access_expires_at,
         )
 
-    def set_scheduler(self, state: str, next_run_at: float | None) -> None:
+    def set_scheduler(
+        self, state: str, next_run_at: float | None, reason: str | None = None
+    ) -> None:
         safe_states = {
             "waiting", "waiting_access", "running", "idle", "blocked", "paused",
             "AUTH_REQUIRED",
@@ -343,7 +366,15 @@ class LocalSyncCoordinator:
             state = "waiting"
         with self._locked():
             data = self._read_unlocked()
-            data.update({"scheduler_state": state, "next_scheduled_sync_epoch": next_run_at})
+            safe_reasons = {
+                "sync_blocked", "auth_required", "user_paused", "local_access_required",
+                "coordinator_busy", "state_unavailable",
+            }
+            data.update({
+                "scheduler_state": state,
+                "scheduler_reason": reason if reason in safe_reasons else None,
+                "next_scheduled_sync_epoch": next_run_at,
+            })
             self._write_unlocked(data)
 
     def set_resource_metrics(
@@ -648,13 +679,39 @@ class LocalSyncCoordinator:
         self._record_activity("sync_started", "local_cli", "started")
         return True
 
-    def begin_scheduled_refresh(self, *, expected_access_id: str) -> bool:
+    def set_access_control_enabled(self, enabled: bool) -> None:
+        """Serialize policy changes with the final permission check at run start."""
+        from easy_finance.desktop.settings import DesktopSettings
+
+        with self._locked():
+            settings = DesktopSettings(self.state_path.with_name("desktop-settings.json"))
+            if settings.access_control_enabled() == enabled:
+                return
+            state = self._read_unlocked()
+            state.update({
+                "access_state": "LOCKED", "access_id": None, "access_owner_pid": None,
+                "access_owner_created_at": None, "access_expires_at": None,
+                "access_monotonic_expires_at": None, "access_indefinite": False,
+            })
+            self._write_unlocked(state)
+            settings.set_access_control_enabled(enabled)
+
+    def _access_control_enabled(self) -> bool:
+        from easy_finance.desktop.settings import DesktopSettings
+
+        return DesktopSettings(
+            self.state_path.with_name("desktop-settings.json")
+        ).access_control_enabled()
+
+    def begin_scheduled_refresh(self, *, expected_access_id: str | None = None) -> bool:
         """Start a permitted scheduled run without consuming the MCP/manual cooldown."""
         with self._locked():
             state = self._read_unlocked()
             if self._reconcile_abandoned_session(state):
                 self._write_unlocked(state)
-            if not self._has_current_access(state, expected_access_id):
+            if self._access_control_enabled() and not self._has_current_access(
+                state, expected_access_id or ""
+            ):
                 return False
             if bool(state["in_progress"]) or bool(state["pending_mcp_request"]):
                 return False
@@ -682,10 +739,9 @@ class LocalSyncCoordinator:
             state = self._read_unlocked()
             if self._reconcile_abandoned_session(state):
                 self._write_unlocked(state)
-            if approve_mcp_request and expected_access_id is None:
-                return False
-            if expected_access_id is not None and not self._has_current_access(
-                state, expected_access_id
+            if (approve_mcp_request or expected_access_id is not None) and (
+                self._access_control_enabled()
+                and not self._has_current_access(state, expected_access_id or "")
             ):
                 return False
             pending = bool(state["pending_mcp_request"])
@@ -808,6 +864,10 @@ class LocalSyncCoordinator:
                 if isinstance(stage_value, str) and stage_value in _SAFE_STAGES
                 else None
             )
+            result_status = result.get("status") if result else None
+            failed_requested = failed
+            # A committed partial capture remains usable even if collection stopped.
+            failed = result_status == "failed" or (failed and result_status != "partial")
             needs_auth = reason in {
                 "session_expired", "authorization_timeout", "additional_verification_required",
                 "pin_required", "auth_required", "invalid_credentials",
@@ -831,11 +891,18 @@ class LocalSyncCoordinator:
                 "pending_mcp_request": False,
                 "sync_state": "failed" if failed else "completed",
                 "last_sync_completed_at": datetime.fromtimestamp(completed_at, UTC).isoformat(),
+                "last_sync_run_id": state.get("current_run_id"),
                 "sync_duration_seconds": duration_seconds,
                 "last_error_code": code,
                 "last_error_stage": stage,
                 "last_sync_source": sync_source,
                 "manual_authorization_required": needs_auth,
+                "last_sync_browser_runtime": _safe_browser_runtime(
+                    result.get("browser_runtime") if result else None
+                ),
+                "last_sync_browser_diagnostic": safe_browser_diagnostic(
+                    result.get("browser_diagnostic") if result else None
+                ),
                 "last_sync_lifecycle": _safe_sync_lifecycle(
                     result.get("sync_lifecycle") if result else None
                 ),
@@ -852,14 +919,26 @@ class LocalSyncCoordinator:
                     result.get("performance_timings_ms") if result else None
                 ),
             })
-            result_status = result.get("status") if result else None
             request_status = (
                 "auth_required" if needs_auth else
                 "failed" if failed else
                 "partial" if result_status == "partial" else "success"
             )
-            update_bank_auth_episode(state, result, failed=failed)
+            update_bank_auth_episode(
+                state, result, failed=failed_requested or result_status == "failed"
+            )
             state["last_sync_outcome"] = request_status
+            bank_sync_id = result.get("bank_sync_id") if result else None
+            try:
+                state["last_balance_sync_id"] = (
+                    str(UUID(bank_sync_id)) if isinstance(bank_sync_id, str) else None
+                )
+            except ValueError:
+                state["last_balance_sync_id"] = None
+            state["last_sync_notice"] = (
+                sync_summary_data(result) if request_status in {"partial", "failed"} else None
+            )
+            state["last_sync_telegram_summary"] = telegram_summary_data(result, request_status)
             if state.get("request_source") == "mcp_approved_locally":
                 state.update({
                     "request_state": request_status,
@@ -891,6 +970,22 @@ class LocalSyncCoordinator:
             request_id=request_id, run_id=run_id, reason=reason,
             duration_ms=round(duration_seconds * 1000) if duration_seconds is not None else None,
         )
+        browser_diagnostic = safe_browser_diagnostic(
+            result.get("browser_diagnostic") if result else None
+        )
+        navigation_error = browser_diagnostic.get("navigation_error")
+        if failed and navigation_error:
+            self._record_activity(
+                "sync_browser_diagnostic", str(source), "failed", run_id=run_id,
+                reason=f"navigation_{navigation_error}",
+            )
+        counts = result.get("account_rejection_counts") if result else None
+        if isinstance(counts, dict) and type(counts.get("missing_currency")) is int:
+            if counts["missing_currency"] > 0:
+                self._record_activity(
+                    "telegram_balance_data_incomplete", str(source), "partial",
+                    run_id=run_id, reason="balance_missing_currency",
+                )
 
     @staticmethod
     def _reconcile_abandoned_session(state: dict[str, object]) -> bool:
@@ -940,9 +1035,13 @@ def _empty_state() -> dict[str, object]:
         "current_run_id": None,
         "last_request_at": None,
         "last_sync_completed_at": None,
+        "last_sync_run_id": None,
+        "last_balance_sync_id": None,
         "last_attempt_at": None,
         "last_sync_source": None,
         "last_sync_outcome": None,
+        "last_sync_notice": None,
+        "last_sync_telegram_summary": None,
         "sync_started_at": None,
         "sync_duration_seconds": None,
         "last_error_code": None,
@@ -957,10 +1056,13 @@ def _empty_state() -> dict[str, object]:
         "access_id": None,
         "access_state": "LOCKED",
         "scheduler_state": "stopped",
+        "scheduler_reason": None,
         "next_scheduled_sync_epoch": None,
         "last_sync_peak_ram_mb": None,
         "last_sync_average_cpu_percent": None,
         "last_sync_peak_process_count": None,
+        "last_sync_browser_runtime": {},
+        "last_sync_browser_diagnostic": {},
         "last_sync_lifecycle": {},
         "last_sync_stage_events": [],
         "last_sync_authorization_diagnostics": [],

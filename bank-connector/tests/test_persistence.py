@@ -33,7 +33,7 @@ def _capture(*, status: str = "OK", amount: str = "12.30") -> TBankCapture:
         name="Daily",
         account_type="debit",
         currency="RUB",
-        account_number_masked="••••4711",
+        account_number_masked='••••0000',
         institution_id="tbank",
     )
     capture.accounts.append(
@@ -292,7 +292,7 @@ def test_schema_upgrade_adds_fields_to_existing_sqlite_schema(tmp_path) -> None:
     assert "connection_id" in account_columns
     assert "institution_id" in account_columns
     assert "debt_amount_currency" in credit_columns
-    assert versions == 7
+    assert versions == 8
     with repository._connect() as connection:
         receipt_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(historical_imports)")
@@ -572,7 +572,7 @@ def test_absent_optional_values_do_not_erase_persisted_account_or_operation_fiel
     changed.captured_operations[0] = replace(changed.captured_operations[0], description=None)
     persist_capture(repository, changed)
 
-    assert repository.list_accounts()[0]["account_number_masked"] == "••••4711"
+    assert repository.list_accounts()[0]["account_number_masked"] == '••••0000'
     transaction = repository.list_persisted_transactions()[0]
     assert transaction["status"] == "FAILED"
     assert transaction["description"] == "Cafe"

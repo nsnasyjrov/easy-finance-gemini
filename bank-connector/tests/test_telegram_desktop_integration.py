@@ -95,7 +95,7 @@ def test_telegram_settings_keep_token_out_of_json_and_pair_owner_bot_atomically(
         user_id=123456,
         chat_id=123456,
         chat_type="private",
-        bot_id=900001,
+        bot_id=654321,
     )
     assert result.value == "pending_local_approval"
     assert controller.confirm_pairing()
@@ -103,7 +103,7 @@ def test_telegram_settings_keep_token_out_of_json_and_pair_owner_bot_atomically(
     assert credentials.get_for(CredentialPurpose.TELEGRAM_BOT_TOKEN) == (
         "synthetic-telegram-token"
     )
-    assert settings.telegram_owner_binding() == (123456, 900001)
+    assert settings.telegram_owner_binding() == (123456, 654321)
     serialized = settings.path.read_text(encoding="utf-8")
     assert "synthetic-telegram-token" not in serialized
     assert code not in serialized
@@ -115,7 +115,7 @@ def test_owner_pair_write_failure_does_not_authorize_pending_owner(tmp_path, mon
     code = controller.issue_pairing()
     assert code is not None
     controller.pairing.claim(
-        code, user_id=123456, chat_id=123456, chat_type="private", bot_id=900001,
+        code, user_id=123456, chat_id=123456, chat_type="private", bot_id=654321,
     )
 
     def failed_save(_owner_id, _bot_id) -> None:
@@ -133,7 +133,7 @@ def test_owner_pair_write_failure_does_not_authorize_pending_owner(tmp_path, mon
 
 def test_changed_get_me_identity_clears_persisted_owner_pair(tmp_path) -> None:
     settings = DesktopSettings(tmp_path / "desktop-settings.json")
-    settings.set_telegram_owner_binding(123456, 900001)
+    settings.set_telegram_owner_binding(123456, 654321)
     controller, _settings, _credentials, _coordinator, _provider = _controller(
         tmp_path, settings=settings,
     )
@@ -237,6 +237,63 @@ def test_telegram_journal_adapter_uses_existing_allowlisted_journal(tmp_path) ->
     assert events[0]["request_id"] is None
 
 
+def test_operational_notification_is_owner_bound_and_failure_is_contained(
+    tmp_path, monkeypatch,
+) -> None:
+    from easy_finance.desktop.telegram import desktop_controller
+    from easy_finance.desktop.telegram.notifications import NotificationKind
+
+    settings = DesktopSettings(tmp_path / "desktop-settings.json")
+    settings.set_telegram_enabled(True)
+    settings.set_telegram_notification_enabled(NotificationKind.SYNC_SUCCESS, True)
+    settings.set_telegram_owner_binding(7, 70)
+    backend = MemoryCredentialBackend()
+    controller, _, credentials, _, _ = _controller(
+        tmp_path, settings=settings, backend=backend,
+    )
+    credentials.set_for(CredentialPurpose.TELEGRAM_BOT_TOKEN, "synthetic-token")
+    controller._observe_bot_identity(70)
+    sent = []
+    events = []
+
+    class Recorder:
+        def record_telegram_event(self, event):
+            events.append(event)
+
+    controller.activity_recorder = Recorder()
+
+    async def failing_send(token, owner_id, bot_id, message, **kwargs):
+        assert not kwargs["cancelled"]()
+        sent.append((owner_id, bot_id, message))
+        raise RuntimeError("synthetic delivery failure")
+
+    monkeypatch.setattr(desktop_controller, "send_bank_auth_message", failing_send)
+    assert controller.start_with_desktop()
+    try:
+        import time
+
+        deadline = time.monotonic() + 2
+        while not controller.can_notify_bank_auth() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert controller.queue_notification(NotificationKind.SYNC_SUCCESS)
+        thread = controller._notification_thread
+        assert thread is not None
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert sent == [(7, 70, "Синхронизация завершена.")]
+        assert any(
+            event.event_type is TelegramEventType.NOTIFICATION_FAILED
+            and event.status is TelegramEventStatus.FAILED
+            for event in events
+        )
+        settings.set_telegram_notification_enabled(NotificationKind.SYNC_SUCCESS, False)
+        assert not controller.queue_notification(NotificationKind.SYNC_SUCCESS)
+        settings.set_telegram_owner_binding(None, None)
+        assert not controller.queue_notification(NotificationKind.SYNC_FAILED)
+    finally:
+        assert controller.shutdown()
+
+
 def test_status_cache_returns_only_the_latest_immutable_snapshot() -> None:
     provider = CachedOperationalStatusProvider()
     snapshot = OperationalSnapshot(
@@ -251,3 +308,238 @@ def test_status_cache_returns_only_the_latest_immutable_snapshot() -> None:
     provider.update(snapshot)
 
     assert provider.snapshot() == snapshot
+
+
+def test_partial_run_reaches_fake_delivery_with_category_and_reason(tmp_path, monkeypatch) -> None:
+    import time
+
+    from easy_finance.desktop.telegram import desktop_controller
+    from easy_finance.desktop.telegram.notifications import (
+        NotificationKind,
+        OperationalNotifications,
+    )
+
+    settings = DesktopSettings(tmp_path / "desktop-settings.json")
+    settings.set_telegram_enabled(True)
+    settings.set_telegram_owner_binding(7, 70)
+    settings.set_telegram_notification_enabled(NotificationKind.SYNC_FAILED, True)
+    controller, _, credentials, _, _ = _controller(tmp_path, settings=settings)
+    credentials.set_for(CredentialPurpose.TELEGRAM_BOT_TOKEN, "synthetic-token")
+    controller._observe_bot_identity(70)
+    events, messages = [], []
+
+    class Recorder:
+        def record_telegram_event(self, event):
+            events.append(event)
+
+    controller.activity_recorder = Recorder()
+
+    async def fake_send(_token, _owner, _bot, message, **kwargs):
+        assert not kwargs["cancelled"]()
+        messages.append(message)
+        return True
+
+    monkeypatch.setattr(desktop_controller, "send_bank_auth_message", fake_send)
+    assert controller.start_with_desktop()
+    try:
+        deadline = time.monotonic() + 2
+        while not controller.can_notify_bank_auth() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        policy = OperationalNotifications()
+        policy.observe({}, authorized=False)
+        state = {
+            "last_sync_run_id": "synthetic-run", "last_sync_outcome": "partial",
+            "last_sync_notice": {
+                "status": "partial", "operations": 3, "operations_received_this_sync": 3,
+                "operations_complete": True, "accounts": 1, "accounts_received_this_sync": 2,
+                "account_rejection_counts": {"missing_currency": 1}, "persistence_state": "saved",
+            },
+        }
+        policy.observe(state, authorized=False)
+        policy.dispatch_next(
+            enabled=settings.telegram_notification_enabled,
+            available=controller.can_notify_bank_auth,
+            enqueue=lambda kind: controller.queue_notification(kind, text=policy.notice()),
+        )
+        thread = controller._notification_thread
+        assert thread is not None
+        thread.join(timeout=2)
+        assert not thread.is_alive() and policy.peek() is None
+        assert messages == [
+            "ℹ️ Синхронизация частичная\nОперации · 3/3\n"
+            "Счета · 1/2 · у 1 не подтверждена валюта"
+        ]
+        assert any(e.reason is TelegramEventReason.SYNC_FAILED_NOTIFICATION for e in events)
+        policy.observe(state, authorized=False)
+        assert policy.peek() is None
+    finally:
+        assert controller.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("gate", "reason"),
+    [
+        ("disabled", TelegramEventReason.DISABLED),
+        ("quiet", TelegramEventReason.QUIET_HOURS),
+        ("access", TelegramEventReason.ACCESS_UNAVAILABLE),
+        ("owner", TelegramEventReason.OWNER_UNBOUND),
+        ("worker", TelegramEventReason.WORKER_UNAVAILABLE),
+    ],
+)
+def test_sync_notification_suppression_is_safe_and_deduplicated(
+    tmp_path, monkeypatch, gate, reason,
+):
+    from types import SimpleNamespace
+
+    from easy_finance.desktop.telegram import desktop_controller
+    from easy_finance.desktop.telegram.notifications import NotificationKind
+
+    controller, settings, _, _, _ = _controller(tmp_path)
+    settings.set_telegram_enabled(True)
+    settings.set_telegram_owner_binding(7, 70)
+    settings.set_telegram_notification_enabled(NotificationKind.SYNC_FAILED, gate != "disabled")
+    if gate == "owner":
+        settings.set_telegram_owner_binding(None, None)
+    monkeypatch.setattr(controller.worker, "snapshot", lambda: SimpleNamespace(
+        is_healthy=lambda: gate != "worker",
+    ))
+    monkeypatch.setattr(controller, "can_notify_bank_auth", lambda: gate != "access")
+    monkeypatch.setattr(desktop_controller, "in_quiet_hours", lambda *args: gate == "quiet")
+    events = []
+    controller.activity_recorder = SimpleNamespace(record_telegram_event=events.append)
+
+    for key in (1, 1, 2):
+        assert not controller.queue_notification(
+            NotificationKind.SYNC_FAILED, text="synthetic private text", notification_key=key,
+        )
+    assert [(e.event_type, e.status, e.reason) for e in events] == [
+        (TelegramEventType.SYNC_NOTIFICATION, TelegramEventStatus.SUPPRESSED, reason),
+    ] * 2
+    assert controller._notification_thread is None
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_sync_notification_records_queue_and_delivery_without_payload(tmp_path, monkeypatch, sent):
+    from types import SimpleNamespace
+
+    from easy_finance.desktop.telegram import desktop_controller
+    from easy_finance.desktop.telegram.notifications import NotificationKind
+
+    controller, settings, credentials, _, _ = _controller(tmp_path)
+    settings.set_telegram_enabled(True)
+    settings.set_telegram_owner_binding(7, 70)
+    settings.set_telegram_notification_enabled(NotificationKind.SYNC_FAILED, True)
+    credentials.set_for(CredentialPurpose.TELEGRAM_BOT_TOKEN, "synthetic-token")
+    monkeypatch.setattr(
+        controller.worker, "snapshot", lambda: SimpleNamespace(is_healthy=lambda: True),
+    )
+    monkeypatch.setattr(controller, "can_notify_bank_auth", lambda: True)
+    monkeypatch.setattr(controller, "_can_notify_with_binding", lambda _binding: True)
+    monkeypatch.setattr(desktop_controller, "in_quiet_hours", lambda *args: False)
+    events = []
+    controller.activity_recorder = SimpleNamespace(record_telegram_event=events.append)
+
+    async def fake_send(*args, **kwargs):
+        return sent
+
+    monkeypatch.setattr(desktop_controller, "send_bank_auth_message", fake_send)
+    assert controller.queue_notification(
+        NotificationKind.SYNC_FAILED, text="synthetic private text",
+    )
+    assert controller._notification_thread is not None
+    controller._notification_thread.join(timeout=3)
+    assert not controller._notification_thread.is_alive()
+    sync_events = [e for e in events if e.event_type is TelegramEventType.SYNC_NOTIFICATION]
+    assert [e.status for e in sync_events] == [
+        TelegramEventStatus.QUEUED,
+        TelegramEventStatus.SENT if sent else TelegramEventStatus.FAILED,
+    ]
+    assert all(e.reason is None and e.duration_ms is None for e in sync_events)
+
+
+def test_partial_run_dispatch_records_suppression_then_retries(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from easy_finance.desktop.telegram import desktop_controller
+    from easy_finance.desktop.telegram.notifications import (
+        NotificationKind,
+        OperationalNotifications,
+    )
+
+    controller, settings, credentials, _, _ = _controller(tmp_path)
+    settings.set_telegram_enabled(True)
+    settings.set_telegram_owner_binding(7, 70)
+    settings.set_telegram_notification_enabled(NotificationKind.SYNC_FAILED, True)
+    credentials.set_for(CredentialPurpose.TELEGRAM_BOT_TOKEN, "synthetic-token")
+    monkeypatch.setattr(
+        controller.worker, "snapshot", lambda: SimpleNamespace(is_healthy=lambda: True),
+    )
+    monkeypatch.setattr(controller, "can_notify_bank_auth", lambda: True)
+    monkeypatch.setattr(controller, "_can_notify_with_binding", lambda _binding: True)
+    quiet = [True]
+    monkeypatch.setattr(desktop_controller, "in_quiet_hours", lambda *args: quiet[0])
+    events = []
+    controller.activity_recorder = SimpleNamespace(record_telegram_event=events.append)
+
+    async def fake_send(*args, **kwargs):
+        return True
+
+    monkeypatch.setattr(desktop_controller, "send_bank_auth_message", fake_send)
+    policy = OperationalNotifications()
+    policy.observe({}, authorized=False)
+    policy.observe({"last_sync_run_id": "synthetic", "last_sync_outcome": "partial"},
+                   authorized=False)
+
+    def dispatch():
+        policy.dispatch_next(
+            enabled=settings.telegram_notification_enabled,
+            available=controller.can_notify_bank_auth,
+            enqueue=lambda kind: controller.queue_notification(kind),
+            sync_enqueue=lambda kind, key: controller.queue_notification(
+                kind, text=policy.notice(), notification_key=key,
+            ),
+        )
+
+    dispatch()
+    dispatch()
+    assert policy.peek() is NotificationKind.SYNC_FAILED
+    quiet[0] = False
+    dispatch()
+    assert policy.peek() is None
+    assert controller._notification_thread is not None
+    controller._notification_thread.join(timeout=3)
+    assert not controller._notification_thread.is_alive()
+    assert [(e.status, e.reason) for e in events
+            if e.event_type is TelegramEventType.SYNC_NOTIFICATION] == [
+        (TelegramEventStatus.SUPPRESSED, TelegramEventReason.QUIET_HOURS),
+        (TelegramEventStatus.QUEUED, None),
+        (TelegramEventStatus.SENT, None),
+    ]
+
+
+def test_sync_notification_worker_start_failure_is_recorded(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from easy_finance.desktop.telegram import desktop_controller
+    from easy_finance.desktop.telegram.notifications import NotificationKind
+
+    controller, settings, _, _, _ = _controller(tmp_path)
+    settings.set_telegram_enabled(True)
+    settings.set_telegram_owner_binding(7, 70)
+    settings.set_telegram_notification_enabled(NotificationKind.SYNC_FAILED, True)
+    monkeypatch.setattr(
+        controller.worker, "snapshot", lambda: SimpleNamespace(is_healthy=lambda: True),
+    )
+    monkeypatch.setattr(controller, "can_notify_bank_auth", lambda: True)
+    monkeypatch.setattr(desktop_controller, "in_quiet_hours", lambda *args: False)
+    events = []
+    controller.activity_recorder = SimpleNamespace(record_telegram_event=events.append)
+
+    def fail_start(_thread):
+        raise RuntimeError("synthetic failure")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    assert not controller.queue_notification(NotificationKind.SYNC_FAILED)
+    assert [(e.event_type, e.status, e.reason) for e in events] == [
+        (TelegramEventType.SYNC_NOTIFICATION, TelegramEventStatus.FAILED, None),
+    ]

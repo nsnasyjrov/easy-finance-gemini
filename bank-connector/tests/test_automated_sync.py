@@ -1,16 +1,23 @@
 import re
+import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import MagicMock
 from urllib.parse import urlsplit
 
 import pytest
 from playwright.sync_api import sync_playwright
 
+import easy_finance.desktop.app as desktop_app
 from easy_finance.auth.pin import TerminalPinReader, TkPinReader, fill_synthetic_pin_field
 from easy_finance.auth.policy import AuthorizationPolicy, AuthorizationSource
 from easy_finance.auth.provider import AuthenticationOutcome
-from easy_finance.desktop.app import _desktop_sync_prompt
+from easy_finance.desktop.access_manager import AccessManager, AccessState
+from easy_finance.desktop.app import DesktopApplication, _desktop_sync_prompt, _scheduled_outcome
+from easy_finance.desktop.sync_coordinator import LocalSyncCoordinator
+from easy_finance.desktop.sync_scheduler import AutonomousSyncScheduler
 from easy_finance.models import BalanceSnapshot, BankAccount, Direction, Transaction
 from easy_finance.services.automated_sync import (
     AuthorizationState,
@@ -553,18 +560,14 @@ def test_partial_accounts_response_does_not_block_operations_or_sqlite_save(tmp_
 
 
 def test_manual_partial_sync_closes_auth_episode_with_existing_session(
-    tmp_path, monkeypatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import threading
     from types import SimpleNamespace
-    from unittest.mock import MagicMock
 
-    from easy_finance.desktop import app as desktop_app
-    from easy_finance.desktop.sync_coordinator import LocalSyncCoordinator
     from easy_finance.services.automated_sync import ManualBrowserAuthenticationProvider
 
     def unexpected_auth(*_args, **_kwargs):
-        pytest.fail("An existing session must not request credentials")
+        pytest.fail("An existing authenticated session must not request credentials")
 
     monkeypatch.setattr(ManualBrowserAuthenticationProvider, "authenticate", unexpected_auth)
     monkeypatch.setattr(CredentialManagerTIdProvider, "authenticate", unexpected_auth)
@@ -583,11 +586,11 @@ def test_manual_partial_sync_closes_auth_episode_with_existing_session(
     monkeypatch.setattr(
         "easy_finance.services.tbank_capture.capture_with_browser", synthetic_capture,
     )
-    app = desktop_app.DesktopApplication.__new__(desktop_app.DesktopApplication)
+    app = DesktopApplication.__new__(DesktopApplication)
     app.database = tmp_path / "synthetic.sqlite3"
     app.coordinator = LocalSyncCoordinator(tmp_path / "state.json")
     app._sync_completed = threading.Event()
-    app.scheduler = SimpleNamespace(clear_auth_required=lambda: None)
+    app.scheduler = SimpleNamespace(clear_auth_required=lambda: None, clear_blocked=lambda: None)
     app.coordinator.finish_manual_refresh({"stop_reason": "session_expired"}, failed=True)
     assert app.coordinator.status(last_sync_at=None)["bank_auth_episode"]
     assert app.coordinator.begin_manual_refresh()
@@ -596,6 +599,7 @@ def test_manual_partial_sync_closes_auth_episode_with_existing_session(
 
     result = app._sync_result
     assert result["status"] == "partial"
+    assert result["account_rejection_counts"] == {"missing_currency": 5}
     assert result["sync_lifecycle"]["authorization_state"] == "authenticated"
     assert result["sync_lifecycle"]["operations_response_state"] == "received"
     assert result["sync_lifecycle"]["persistence_state"] == "saved"
@@ -1600,3 +1604,223 @@ def test_missing_tid_credential_stops_without_manual_fallback(monkeypatch) -> No
     assert calls == [True]
     assert capture._stop_message == "t_id_credential_missing"
     assert page.visited == []
+
+
+def test_refresh_paths_reuse_the_same_persistent_profile(tmp_path, monkeypatch) -> None:
+    from easy_finance.auth.browser import persistent_firefox_context
+    from easy_finance.auth.policy import uses_background_browser
+
+    monkeypatch.setenv("EASY_FINANCE_DATA_DIR", str(tmp_path))
+    launches = []
+    closes = []
+
+    class Context:
+        def close(self):
+            closes.append(True)
+
+    class Firefox:
+        def launch_persistent_context(self, path, **options):
+            launches.append((path, options))
+            return Context()
+
+    class Playwright:
+        firefox = Firefox()
+
+    paths = [
+        (AuthorizationPolicy.BOUNDED_INTERACTIVE_WAIT, AuthorizationSource.TRAY, False),
+        (AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS, AuthorizationSource.SCHEDULED, True),
+        (AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS, AuthorizationSource.MCP, True),
+    ]
+    for policy, source, expected_headless in paths:
+        headless = uses_background_browser(policy, source)
+        assert headless is expected_headless
+        with persistent_firefox_context(Playwright(), headless=headless):
+            pass
+    assert launches == [
+        (
+            str(tmp_path / "tbank-firefox-profile"),
+            {"headless": headless, "accept_downloads": False, "service_workers": "block"},
+        )
+        for _, _, headless in paths
+    ]
+    assert len(closes) == 3
+
+
+def test_operations_login_redirect_is_not_immediately_expired() -> None:
+    capture = TBankCapture()
+
+    class RedirectPage(FakePage):
+        def __init__(self):
+            super().__init__(capture, signed_in=True)
+            self.redirect_pending = False
+            self.waits = 0
+
+        def goto(self, url, *, wait_until, timeout):
+            self.redirect_pending = True
+            self.signed_in = False
+            self.url = "https://www.tbank.ru/auth/login/"
+            self.target = (url, wait_until, timeout)
+
+        def wait_for_timeout(self, milliseconds):
+            if self.redirect_pending:
+                self.waits += 1
+                if self.waits == 3:
+                    self.redirect_pending = False
+                    url, wait_until, timeout = self.target
+                    super().goto(url, wait_until=wait_until, timeout=timeout)
+            super().wait_for_timeout(milliseconds)
+
+    page = RedirectPage()
+    run_automated_sync_flow(
+        page,
+        capture,
+        context=FakeContext(page),
+        prior_profile=True,
+        prompt=lambda _: pytest.fail("unexpected prompt"),
+        on_stage=lambda _: None,
+        authorization_policy=AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+        authorization_source=AuthorizationSource.SCHEDULED,
+        dataset_timeout_seconds=0.1,
+    )
+    assert page.waits == 3
+    assert not capture.stopped
+    assert capture.sync_lifecycle.operations_navigation_state == "reached"
+
+
+def test_persistent_login_after_redirect_wait_is_not_proof_of_expiry() -> None:
+    capture = TBankCapture()
+
+    class LoginPage(FakePage):
+        def goto(self, url, *, wait_until, timeout):
+            self.signed_in = False
+            self.url = "https://www.tbank.ru/auth/login/"
+
+    page = LoginPage(capture, signed_in=True)
+    run_automated_sync_flow(
+        page, capture, context=FakeContext(page), prior_profile=True,
+        prompt=lambda _: pytest.fail("unexpected prompt"), on_stage=lambda _: None,
+        authorization_policy=AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+        authorization_source=AuthorizationSource.MCP,
+    )
+    assert capture.summary()["stop_reason"] == "auth_required"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_desktop_committed_lifecycle_survives_summary_and_next_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool,
+) -> None:
+    def synthetic_capture(*, on_capture, **_kwargs):
+        capture = TBankCapture()
+        _run(FakePage(capture, signed_in=True), capture)
+        operation = capture.captured_operations[0]
+        capture.captured_operations[0] = replace(
+            operation, transaction=operation.transaction.model_copy(
+                update={"occurred_at": datetime(2026, 1, 1, tzinfo=UTC)}
+            ),
+        )
+        if partial:
+            capture.accounts_status.status = "partial"
+        summary = capture.summary()
+        assert summary["sync_lifecycle"]["persistence_state"] == "not_started"
+        on_capture(capture)
+        return summary
+
+    monkeypatch.setattr(
+        "easy_finance.services.tbank_capture.capture_with_browser", synthetic_capture,
+    )
+    monkeypatch.setattr(desktop_app, "SyncResourceMonitor", MagicMock)
+    app = DesktopApplication.__new__(DesktopApplication)
+    app.database = tmp_path / "finance.sqlite3"
+    now = [1000.0]
+    app.coordinator = LocalSyncCoordinator(
+        tmp_path / "state.json", cooldown_seconds=1, clock=lambda: now[0],
+    )
+    app._sync_completed = threading.Event()
+    results = []
+
+    def sync_action() -> bool | str:
+        assert app.coordinator.begin_manual_refresh()
+        app._run_manual_sync()
+        results.append(app._sync_result)
+        return _scheduled_outcome(app._sync_result)
+
+    app.scheduler = AutonomousSyncScheduler(
+        sync_action=sync_action, access_allowed=lambda: True,
+        interval_seconds=900, clock=lambda: now[0],
+    )
+    for now[0] in (1900.0, 2800.0):
+        app.scheduler.run_due()
+        result = results[-1]
+        assert result["status"] == ("partial" if partial else "success")
+        assert result["accounts_complete"] is (not partial)
+        assert result["sync_lifecycle"]["persistence_state"] == "saved"
+        assert app.scheduler.state == "idle"
+        state = app.coordinator.status(last_sync_at=None)
+        assert state["last_sync_lifecycle"]["persistence_state"] == "saved"
+        assert SQLiteRepository(app.database).count_transactions() == 1
+    assert len(results) == 2
+
+
+def test_sqlite_commit_failure_never_marks_capture_saved(tmp_path: Path) -> None:
+    class ForeignKeyRepository(SQLiteRepository):
+        def _connect(self):
+            connection = super()._connect()
+            connection.execute("PRAGMA foreign_keys = ON")
+            return connection
+
+    repository = ForeignKeyRepository(tmp_path / "finance.sqlite3")
+    connection = repository._connect()
+    try:
+        connection.executescript(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);"
+            "CREATE TABLE child (parent_id INTEGER REFERENCES parent(id) "
+            "DEFERRABLE INITIALLY DEFERRED);"
+            "CREATE TRIGGER fail_commit AFTER INSERT ON sync_runs "
+            "BEGIN INSERT INTO child VALUES (1); END;"
+        )
+    finally:
+        connection.close()
+    capture = TBankCapture()
+    _run(FakePage(capture, signed_in=True), capture)
+    result = persist_capture(repository, capture)
+    assert result["status"] == "failed"
+    assert capture.sync_lifecycle.persistence_state == "failed"
+    assert repository.count_transactions() == 0
+    assert not _scheduled_outcome(
+        {"status": "failed", "sync_lifecycle": capture.sync_lifecycle.as_dict()}
+    )
+
+
+def test_scheduler_rejects_missing_operations_auth_revocation_and_pause(tmp_path: Path) -> None:
+    capture = TBankCapture()
+    capture.sync_lifecycle.authorization_state = "authenticated"
+    capture.sync_lifecycle.operations_navigation_state = "reached"
+    capture.sync_lifecycle.browser_session_state = "closed"
+    capture.sync_lifecycle.persistence_state = "saved"
+    assert _scheduled_outcome(
+        {"status": "partial", "sync_lifecycle": capture.sync_lifecycle.as_dict()}
+    ) is False
+    assert _scheduled_outcome(
+        {"status": "failed", "stop_reason": "auth_required"}
+    ) == "AUTH_REQUIRED"
+
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json")
+    access = AccessManager(coordinator, owner_pid=123, process_exists=lambda _pid: True,
+                           process_created_at=lambda _pid: 123.0)
+    access.grant()
+    assert access.revoke()
+    assert access.status().state is AccessState.REVOKED
+    calls = []
+    scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: calls.append(1) or True,
+        access_allowed=lambda: access.status().pass_access_on,
+        interval_seconds=900, clock=lambda: 1000,
+    )
+    scheduler.run_due(now=1900)
+    assert scheduler.state == "waiting_access"
+    scheduler.set_paused(True)
+    access.grant()
+    scheduler.run_due(now=2800)
+    scheduler.run_due(now=3700)
+    assert scheduler.state == "paused"
+    assert calls == []

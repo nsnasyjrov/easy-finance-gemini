@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import http.client
 import os
-import signal
 import socket
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import psutil
 
 TUNNEL_EXECUTABLE_ENV = "EASY_FINANCE_TUNNEL_EXECUTABLE"
 TUNNEL_PROFILE = "easy-finance"
@@ -136,10 +138,76 @@ class TunnelManager:
     def process(self) -> subprocess.Popen[bytes] | None:
         return self._process
 
-    def start(self) -> TunnelState:
+    def owns_live_process(self) -> bool:
+        return self._owns_process and self._process is not None and self._process.poll() is None
+
+    def port_open(self) -> bool:
+        return self._port_open()
+
+    def orphaned_profile_listener(self) -> psutil.Process | None:
+        """Find a unique orphan of the configured Tunnel executable and profile."""
+        if (
+            self.profile != TUNNEL_PROFILE or self.executable is None
+            or not self.executable.is_absolute()
+        ):
+            return None
+        try:
+            listeners = {
+                connection.pid
+                for connection in psutil.net_connections(kind="tcp")
+                if connection.status == psutil.CONN_LISTEN and connection.laddr
+                and connection.laddr.ip == TUNNEL_ADMIN_HOST and connection.laddr.port == self.port
+            }
+            if len(listeners) != 1 or None in listeners:
+                return None
+            pid = next(iter(listeners))
+            if pid is None:
+                return None
+            process = psutil.Process(pid)
+            created = process.create_time()
+            if (
+                Path(process.exe()).resolve() != self.executable.resolve()
+                or process.cmdline()[1:] != ["run", "--profile", self.profile]
+            ):
+                return None
+            parent_pid = process.ppid()
+            if parent_pid <= 0:
+                return None
+            try:
+                parent = psutil.Process(parent_pid)
+                if parent.create_time() <= created:
+                    return None
+            except psutil.NoSuchProcess:
+                pass
+            # psutil checks PID reuse when signaling a Process object.
+            if not process.is_running() or process.create_time() != created:
+                return None
+            return process
+        except (OSError, psutil.Error):
+            return None
+
+    def stop_orphaned_profile(self) -> bool:
+        """Stop a verified orphan once, with a bounded wait."""
+        process = self.orphaned_profile_listener()
+        if process is None:
+            return False
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+            return not self._port_open()
+        except (OSError, psutil.Error):
+            return False
+
+    def start(self, *, cancel: threading.Event | None = None) -> TunnelState:
+        if cancel is not None and cancel.is_set():
+            return TunnelState("stopped", False, False)
         health_ok = self._probe("/healthz")
         ready = self._probe("/readyz")
         if health_ok and ready:
+            if self._owns_process and self._process is not None:
+                if self._process.poll() is None:
+                    return TunnelState("ready", True, True)
+                self._process = None
             self._owns_process = False
             return TunnelState("ready", True, True, reused_existing=True)
         if self._port_open():
@@ -166,6 +234,9 @@ class TunnelManager:
         self._owns_process = True
         deadline = self._clock() + self._startup_timeout
         while self._clock() < deadline:
+            if cancel is not None and cancel.is_set():
+                self.stop()
+                return TunnelState("stopped", False, False)
             if self._process.poll() is not None:
                 self._process = None
                 self._owns_process = False
@@ -184,25 +255,49 @@ class TunnelManager:
             return False
         return opener(parsed.geturl())
 
-    def stop(self, timeout: float = 5.0) -> None:
-        process = self._process
-        owned = self._owns_process
-        self._process = None
-        self._owns_process = False
-        if not owned or process is None or process.poll() is not None:
-            return
+    def current_instance_matches(self, runtime_started: float) -> bool:
+        """Bind the health snapshot to the child we started and its listening socket."""
+        child = self._process
+        if not self._owns_process or child is None or child.poll() is not None:
+            return False
         try:
-            if os.name == "nt":
-                process.send_signal(signal.CTRL_BREAK_EVENT)
-            else:
+            process = psutil.Process(child.pid)
+            created = process.create_time()
+            if not created - 1 <= runtime_started <= created + 10:
+                return False
+            return any(
+                c.status == psutil.CONN_LISTEN and c.laddr
+                and c.laddr.ip == TUNNEL_ADMIN_HOST and c.laddr.port == self.port
+                for c in process.net_connections(kind="tcp")
+            ) and child.poll() is None
+        except (OSError, psutil.Error):
+            return False
+
+    def stop_for_region(self) -> bool:
+        """Stop only a child started by this manager. Never terminate a reused listener."""
+        return self.stop() and not self._port_open()
+
+    def stop(self, timeout: float = 5.0) -> bool:
+        process = self._process
+        if not self._owns_process or process is None:
+            return True
+        try:
+            if process.poll() is None:
+                # The windowless Desktop and child do not share a console.
                 process.terminate()
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            process.terminate()
-            try:
-                process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=timeout)
-        except OSError:
-            return
+                try:
+                    process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if process.poll() is not None:
+            self._process = None
+            self._owns_process = False
+            return True
+        return False

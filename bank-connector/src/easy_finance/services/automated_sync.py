@@ -297,6 +297,26 @@ def authorization_state(page: Any, *, prior_profile: bool) -> AuthorizationState
     return AuthorizationState.UNKNOWN
 
 
+def _wait_for_operations_redirect(page: Any, context: Any | None, *, prior_profile: bool) -> Any:
+    """Allow a transient login document to redirect before classifying it."""
+    for _ in range(30):
+        page = _current_page(page, context, prior_profile=prior_profile)
+        parsed = urlsplit(page.url)
+        if (
+            parsed.scheme == "https"
+            and parsed.hostname == "www.tbank.ru"
+            and parsed.path.rstrip("/") == _OPERATIONS_UI_PATH
+        ):
+            break
+        if (
+            authorization_state(page, prior_profile=prior_profile)
+            is not AuthorizationState.AUTH_REQUIRED
+        ):
+            break
+        page.wait_for_timeout(100)
+    return _current_page(page, context, prior_profile=prior_profile)
+
+
 def _authorization_stop_reason(state: AuthorizationState) -> str:
     return {
         AuthorizationState.PIN_REQUIRED: "pin_required",
@@ -1003,7 +1023,7 @@ def run_automated_sync_flow(
                     capture._stop("operations_navigation_unavailable")
                     on_stage("Sync stopped: Operations page navigation failed.")
                     return
-                page = _current_page(page, context, prior_profile=prior_profile)
+                page = _wait_for_operations_redirect(page, context, prior_profile=prior_profile)
                 target_url = urlsplit(page.url)
                 if not (
                     target_url.scheme == "https"
@@ -1023,10 +1043,10 @@ def run_automated_sync_flow(
                         capture.sync_lifecycle.authorization_state = "auth_required"
                         capture.sync_lifecycle.authorization_at = datetime.now(UTC)
                     reason = (
-                        "additional_verification_required"
-                        if state is AuthorizationState.ADDITIONAL_CHECK
-                        else "session_expired"
-                        if state in {
+                        _authorization_stop_reason(state)
+                        if state
+                        in {
+                            AuthorizationState.ADDITIONAL_CHECK,
                             AuthorizationState.EXPIRED,
                             AuthorizationState.AUTH_REQUIRED,
                         }

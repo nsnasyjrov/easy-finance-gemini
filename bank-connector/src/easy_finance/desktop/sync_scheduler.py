@@ -66,7 +66,8 @@ class AutonomousSyncScheduler:
         self._wake.set()
 
     def set_paused(self, paused: bool) -> None:
-        self._paused = paused
+        with self._lock:
+            self._paused = paused
         self._wake.set()
 
     def _emit(self, status: SchedulerStatus) -> None:
@@ -110,7 +111,6 @@ class AutonomousSyncScheduler:
                     return
             elif self._paused:
                 if current >= self.next_scheduled_sync_at.timestamp():
-                    self._pending = False
                     self.state = "paused"
                     self.next_scheduled_sync_at = datetime.fromtimestamp(
                         current + self.interval_seconds, UTC
@@ -176,7 +176,11 @@ class AutonomousSyncScheduler:
                 self.next_scheduled_sync_at = datetime.fromtimestamp(
                     max(current, self.clock()) + self.interval_seconds, UTC
                 )
-        self._emit(SchedulerStatus(self.state))
+        reason = (
+            "sync_blocked" if self.state == "blocked" else
+            "auth_required" if self.state == "AUTH_REQUIRED" else None
+        )
+        self._emit(SchedulerStatus(self.state, reason))
 
     def require_auth(self) -> None:
         with self._lock:
@@ -189,6 +193,16 @@ class AutonomousSyncScheduler:
             if self.state == "AUTH_REQUIRED":
                 self.state = "idle"
         self._emit(SchedulerStatus(self.state))
+
+    def clear_blocked(self) -> bool:
+        """Allow an explicit retry after a failed run, without scheduling a retry loop."""
+        with self._lock:
+            if self.state != "blocked" or self._running or self._closed:
+                return False
+            self.state = "idle"
+        self._emit(SchedulerStatus("idle"))
+        self._wake.set()
+        return True
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
