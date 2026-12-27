@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import typer
 
+from easy_finance.account_targets import priority_identity_report
 from easy_finance.auth.browser import (
     BrowserUnavailable,
     ProfileOwnershipError,
@@ -189,6 +190,18 @@ def accounts_list() -> None:
     typer.echo(_json(accounts))
 
 
+@accounts_app.command("priority-types")
+def accounts_priority_types() -> None:
+    """Report which stored account types the exact priority identities see.
+
+    Read-only local diagnostics. The output contains account type labels, currency
+    codes and counts only: no account identifiers, masked numbers, balances,
+    captured responses or credentials. Nothing is bound or changed.
+    """
+    repository = SQLiteRepository(database_path(), read_only=True)
+    typer.echo(_json(priority_identity_report(repository.list_accounts())))
+
+
 @accounts_app.command("register")
 def accounts_register(
     institution: InstitutionId = typer.Option(..., "--institution"),  # noqa: B008
@@ -317,7 +330,7 @@ def sync(manual: bool = typer.Option(False, "--manual")) -> None:
         typer.echo("Sync failed; diagnostic details were not saved.", err=True)
         raise typer.Exit(1) from None
     finally:
-        coordinator.finish_manual_refresh(summary, failed=not bool(result))
+        coordinator.finish_manual_refresh({**summary, **result}, failed=not bool(result))
     if not result:
         typer.echo("Capture ended without a persistable result.", err=True)
         raise typer.Exit(2)

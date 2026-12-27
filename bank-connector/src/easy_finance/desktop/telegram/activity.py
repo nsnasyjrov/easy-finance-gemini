@@ -8,6 +8,9 @@ from typing import Protocol
 
 
 class TelegramEventType(StrEnum):
+    SYNC_NOTIFICATION = "telegram_sync_notification"
+    NOTIFICATION_SENT = "telegram_notification_sent"
+    NOTIFICATION_FAILED = "telegram_notification_failed"
     BANK_AUTH_SENT = "telegram_bank_auth_sent"
     BANK_AUTH_FAILED = "telegram_bank_auth_failed"
     STARTED = "telegram_started"
@@ -22,6 +25,9 @@ class TelegramEventType(StrEnum):
 
 
 class TelegramEventStatus(StrEnum):
+    QUEUED = "queued"
+    SENT = "sent"
+    SUPPRESSED = "suppressed"
     STARTED = "started"
     SUCCESS = "success"
     RETRYING = "retrying"
@@ -31,6 +37,12 @@ class TelegramEventStatus(StrEnum):
 
 
 class TelegramEventReason(StrEnum):
+    DISABLED = "disabled"
+    QUIET_HOURS = "quiet_hours"
+    ACCESS_UNAVAILABLE = "access_unavailable"
+    WORKER_UNAVAILABLE = "worker_unavailable"
+    SYNC_FAILED_NOTIFICATION = "sync_failed_notification"
+    SYNC_SUCCESS_NOTIFICATION = "sync_success_notification"
     NETWORK_ERROR = "network_error"
     SERVER_ERROR = "server_error"
     INVALID_TOKEN = "invalid_token"

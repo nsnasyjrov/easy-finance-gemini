@@ -12,9 +12,10 @@ import pytest
 from easy_finance.auth.policy import AuthorizationPolicy, AuthorizationSource
 from easy_finance.desktop import app as desktop_app
 from easy_finance.desktop.access_manager import AccessState
+from easy_finance.desktop.mcp_connection_guard import McpConnectionGuard
 from easy_finance.desktop.settings import DesktopSettings
 from easy_finance.desktop.sync_coordinator import CoordinatorBusy
-from easy_finance.desktop.sync_scheduler import SyncMode
+from easy_finance.desktop.sync_scheduler import AutonomousSyncScheduler, SyncMode
 from easy_finance.desktop.telegram.desktop_adapter import CachedOperationalStatusProvider
 from easy_finance.desktop.telegram.handlers import OperationalSnapshot
 from easy_finance.desktop.telegram.runtime import TelegramSnapshot, TelegramState
@@ -105,7 +106,14 @@ def _application(root: Tk, tmp_path):
     instance.scheduler = _Scheduler()
     instance.coordinator = _Coordinator()
     instance.credentials = _Credentials()
+    instance.telegram = SimpleNamespace(delivery_status=(None, None),
+        scan_financial_notifications=lambda **_kwargs: False)
     instance.tunnel = _Tunnel()
+    instance.mcp_guard = McpConnectionGuard(
+        instance.tunnel, tmp_path / "guard.json",
+        enabled=instance.settings.suspend_mcp_on_region_rejection,
+    )
+    instance._mcp_retry_running = False
     instance._settings_window = None
     instance._activity_window = None
     instance._overview_window = None
@@ -119,6 +127,7 @@ def _application(root: Tk, tmp_path):
 
 def test_scheduled_refresh_selects_bank_supported_recovery_policy() -> None:
     instance = object.__new__(desktop_app.DesktopApplication)
+    instance.settings = SimpleNamespace(access_control_enabled=lambda: True)
     instance.coordinator = SimpleNamespace(
         status=lambda **_kwargs: {"pending_mcp_request": False},
         begin_scheduled_refresh=lambda **_kwargs: True,
@@ -153,7 +162,9 @@ def test_access_expiry_notifications_are_once_per_grant_and_disableable(tmp_path
     app.icon = None
     app.root = SimpleNamespace(after=lambda *_args: "timer")
     expiry = time() + 1800
-    settings = SimpleNamespace(access_expiry_notifications_enabled=lambda: True)
+    settings = SimpleNamespace(
+        access_control_enabled=lambda: True, access_expiry_notifications_enabled=lambda: True
+    )
     status = SimpleNamespace(
         state=AccessState.AUTHORIZED, pass_access_on=True, indefinite=False,
         grant_id="grant-1",
@@ -181,7 +192,9 @@ def test_access_expiry_notifications_are_once_per_grant_and_disableable(tmp_path
     assert len(notifications) == 2
     assert "истёк" in notifications[1]
 
-    app.settings = SimpleNamespace(access_expiry_notifications_enabled=lambda: False)
+    app.settings = SimpleNamespace(
+        access_control_enabled=lambda: True, access_expiry_notifications_enabled=lambda: False
+    )
     app._access_warning_sent_for = None
     app._access_expiry_sent_for = None
     app._access_tick()
@@ -204,7 +217,9 @@ def test_access_tick_keeps_running_when_coordinator_is_temporarily_unavailable()
         remaining_seconds=0, indefinite=False, grant_id=None,
         reason_code="state_unavailable",
     ))
-    app.settings = SimpleNamespace(access_expiry_notifications_enabled=lambda: False)
+    app.settings = SimpleNamespace(
+        access_control_enabled=lambda: True, access_expiry_notifications_enabled=lambda: False
+    )
 
     app._access_tick()
 
@@ -267,7 +282,9 @@ def test_access_tick_updates_tray_tooltip_without_rebuilding_native_menu(
         remaining_seconds=remaining,
     ))
     app.coordinator = SimpleNamespace(get_access=lambda: {"expires_at": expiry})
-    app.settings = SimpleNamespace(access_expiry_notifications_enabled=lambda: False)
+    app.settings = SimpleNamespace(
+        access_control_enabled=lambda: True, access_expiry_notifications_enabled=lambda: False
+    )
     app._notify = lambda *_args, **_kwargs: None
 
     app._access_tick()
@@ -339,6 +356,7 @@ def test_telegram_shutdown_failure_does_not_block_desktop_shutdown(
             stopped.append("icon")
 
     app = object.__new__(desktop_app.DesktopApplication)
+    app.mcp_guard = SimpleNamespace(closing=Event(), close=lambda: app.tunnel.stop())
     app._closed = False
     app._access_tick_id = None
     app._telegram_status_tick_id = None
@@ -356,6 +374,7 @@ def test_telegram_shutdown_failure_does_not_block_desktop_shutdown(
     )
     app.scheduler = Component()
     app.access = Component()
+    app.settings = SimpleNamespace(access_control_enabled=lambda: True)
     app.tunnel = Component()
     app.icon = Icon()
     app.root = Root()
@@ -388,6 +407,9 @@ def test_telegram_health_probe_runs_outside_tk_thread() -> None:
     app._telegram_status_probe_thread = None
     app.telegram = SimpleNamespace(reconcile_bot_identity=lambda: None)
     app.telegram_status_provider = CachedOperationalStatusProvider()
+    app.scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: True, access_allowed=lambda: True, mode=SyncMode.HYBRID,
+    )
     app.access = SimpleNamespace(status=lambda: SimpleNamespace(
         state=AccessState.LOCKED,
         pass_access_on=False,
@@ -428,6 +450,7 @@ def test_control_center_and_tray_show_expired_telegram_health() -> None:
 
     app = object.__new__(desktop_app.DesktopApplication)
     app._telegram_status_label = Label()
+    app._telegram_delivery_label = None
     app._telegram_pairing_label = None
     app.telegram = SimpleNamespace(worker=SimpleNamespace(snapshot=lambda: snapshot))
     app.telegram_status_provider = CachedOperationalStatusProvider()
@@ -520,6 +543,7 @@ def test_mcp_refresh_selects_bank_supported_recovery_policy(tmp_path) -> None:
 
 def test_scheduled_refresh_returns_retry_when_coordinator_is_busy() -> None:
     app = object.__new__(desktop_app.DesktopApplication)
+    app.settings = SimpleNamespace(access_control_enabled=lambda: True)
     app.access = SimpleNamespace(status=lambda: SimpleNamespace(
         pass_access_on=True, grant_id="grant-1", reason_code=None,
     ))
@@ -551,6 +575,7 @@ def test_mcp_transient_access_failure_preserves_pending_request(reason, tmp_path
     app.settings = DesktopSettings(tmp_path / "settings.json")
     app.settings.set_sync(SyncMode.HYBRID, 900)
     app.settings.set_allow_mcp_refresh_requests(True)
+    app.settings.set_access_control_enabled(True)
     app.access = SimpleNamespace(status=lambda: SimpleNamespace(
         pass_access_on=False, grant_id=None, reason_code=reason,
     ))
@@ -724,3 +749,43 @@ def test_settings_window_is_singleton_cancel_discards_and_reopens(
         assert app._overview_window is overview_window
     finally:
         root.destroy()
+
+def test_control_center_shows_only_safe_browser_diagnostics(tmp_path, monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    app = object.__new__(desktop_app.DesktopApplication)
+    app._overview_label = MagicMock()
+    app._overview_label.winfo_exists.return_value = True
+    app.coordinator = SimpleNamespace(
+        status=lambda **_kwargs: {
+            "last_sync_browser_diagnostic": {
+                "stage": "open_sync_login", "navigation_error": "connection_reset",
+                "message": "secret",
+            },
+        },
+        activity_events=lambda **_kwargs: [
+            {
+                "event_type": "mcp_handler_completed",
+                "occurred_at": "2026-12-22T17:20:00+00:00",
+                "status": "completed",
+            }
+        ],
+    )
+    app.tunnel = _Tunnel()
+    app.database = tmp_path / "synthetic.sqlite3"
+    app._mcp_guard_message = lambda: ""
+    app._overview_access_label = None
+    app._overview_pause_button = None
+    repository = MagicMock()
+    repository.latest_dataset_sync.return_value = None
+    monkeypatch.setattr(desktop_app, "SQLiteRepository", lambda *_args, **_kwargs: repository)
+    app._refresh_overview()
+    text = app._overview_label.configure.call_args.kwargs["text"]
+    assert "connection_reset" in text and "open_sync_login" in text
+    assert "secret" not in text
+    assert "🔄 СИНХРОНИЗАЦИЯ" in text
+    assert "📦 ДАННЫЕ" in text and "Счета: нет записей" in text
+    assert "Операции: нет записей" in text
+    assert "🔌 СОЕДИНЕНИЕ" in text and "📋 ДИАГНОСТИКА" in text
+    assert "не подтверждает доставку ответа" in text
+    assert "\n\n\n" not in text

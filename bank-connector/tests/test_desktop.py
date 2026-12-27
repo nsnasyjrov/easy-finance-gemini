@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from datetime import UTC, datetime
 from typing import Any
@@ -17,6 +18,10 @@ from easy_finance.desktop.tunnel import (
     child_environment,
     resolve_tunnel_executable,
 )
+
+_SYNTHETIC_BUILD_ID_1 = "easy-finance-" + "0" * 15 + "1"
+_SYNTHETIC_BUILD_ID_2 = "easy-finance-" + "0" * 15 + "2"
+
 
 
 class MemoryCredentials:
@@ -144,14 +149,14 @@ def test_runtime_diagnostics_records_only_safe_lifecycle_fields(tmp_path) -> Non
     record_runtime_event(
         path,
         phase="ready",
-        build_id="easy-finance-0123456789abcdef",
+        build_id=f'{_SYNTHETIC_BUILD_ID_1}',
         elapsed_ms=432.1,
         reason="startup_complete",
     )
     events = __import__("json").loads(path.read_text(encoding="utf-8"))["events"]
 
     assert events[0]["phase"] == "ready"
-    assert events[0]["build_id"] == "easy-finance-0123456789abcdef"
+    assert events[0]["build_id"] == f'{_SYNTHETIC_BUILD_ID_1}'
     assert events[0]["elapsed_ms"] == 432.1
     assert "credential" not in str(events).casefold()
 
@@ -208,10 +213,10 @@ def test_managed_autostart_uses_only_easy_finance_run_value(monkeypatch) -> None
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
     )
     executable = (
-        "C:\\Users\\Sample User\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\"
-        r"easy-finance-0123456789abcdef\Scripts\easy-finance-desktop.exe"
+        'X:\\Sandbox\\ExampleUser\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\'
+        f'{_SYNTHETIC_BUILD_ID_1}\\Scripts\\easy-finance-desktop.exe'
     )
-    registry.values[(run_key, "AnotherApp")] = '"C:\\AnotherApp.exe"'
+    registry.values[(run_key, "AnotherApp")] = '"X:\\AnotherApp.exe"'
     registry.values[(approved_key, "EasyFinance")] = bytes([3, 0, 0, 0]) + bytes(8)
 
     configure_autostart(True, executable=executable)
@@ -226,7 +231,7 @@ def test_managed_autostart_uses_only_easy_finance_run_value(monkeypatch) -> None
         "easy_finance.desktop.app:main"
     )
     configure_autostart(False, executable=executable)
-    assert registry.values == {(run_key, "AnotherApp"): '"C:\\AnotherApp.exe"'}
+    assert registry.values == {(run_key, "AnotherApp"): '"X:\\AnotherApp.exe"'}
 
 
 def test_autostart_launcher_tracks_current_versioned_runtime(monkeypatch, tmp_path) -> None:
@@ -285,13 +290,13 @@ def test_autostart_migrates_legacy_runtime_command_and_respects_windows_disable(
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
     )
     legacy = (
-        '"C:\\Users\\Sample User\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\'
-        'easy-finance-fedcba9876543210\\Scripts\\pythonw.exe" '
+        '"X:\\Sandbox\\ExampleUser\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\'
+        f'{_SYNTHETIC_BUILD_ID_2}\\Scripts\\pythonw.exe" '
         "-m easy_finance.desktop.app"
     )
     current = (
-        "C:\\Users\\Sample User\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\"
-        r"easy-finance-0123456789abcdef\Scripts\easy-finance-desktop.exe"
+        'X:\\Sandbox\\ExampleUser\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\'
+        f'{_SYNTHETIC_BUILD_ID_1}\\Scripts\\easy-finance-desktop.exe'
     )
     startup_approved_disabled = bytes([3, 0, 0, 0]) + bytes(8)
     registry.values[(run_key, "EasyFinance")] = legacy
@@ -330,7 +335,7 @@ def test_autostart_migration_does_not_enable_an_unregistered_app(monkeypatch) ->
     registry = FakeRegistry()
     monkeypatch.setitem(sys.modules, "winreg", registry)
     assert refresh_autostart_registration(
-        executable=r"C:\runtimes\easy-finance-0123456789abcdef\Scripts\easy-finance-desktop.exe"
+        executable=f'X:\\runtimes\\{_SYNTHETIC_BUILD_ID_1}\\Scripts\\easy-finance-desktop.exe'
     ) is False
 
 
@@ -351,7 +356,7 @@ def test_autostart_migration_does_not_rewrite_unrecognized_run_command(monkeypat
         def __init__(self) -> None:
             self.values = {
                 (r"Software\Microsoft\Windows\CurrentVersion\Run", "EasyFinance"):
-                    '"C:\\OtherVendor\\startup.exe"'
+                    '"X:\\OtherVendor\\startup.exe"'
             }
 
         def OpenKey(self, _root: str, path: str, _reserved: int, _access: int) -> str:
@@ -366,15 +371,15 @@ def test_autostart_migration_does_not_rewrite_unrecognized_run_command(monkeypat
 
     assert refresh_autostart_registration(
         executable=(
-            "C:\\Users\\Sample User\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\"
-            r"easy-finance-0123456789abcdef\Scripts\easy-finance-desktop.exe"
+            'X:\\Sandbox\\ExampleUser\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\'
+            f'{_SYNTHETIC_BUILD_ID_1}\\Scripts\\easy-finance-desktop.exe'
         )
     ) is False
     configure_autostart(
         False,
         executable=(
-            "C:\\Users\\Sample User\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\"
-            r"easy-finance-0123456789abcdef\Scripts\easy-finance-desktop.exe"
+            'X:\\Sandbox\\ExampleUser\\AppData\\Local\\Programs\\EasyFinance\\runtimes\\'
+            f'{_SYNTHETIC_BUILD_ID_1}\\Scripts\\easy-finance-desktop.exe'
         ),
     )
     assert registry.values == before
@@ -543,8 +548,8 @@ def test_tunnel_timeout_and_port_conflict_fail_without_retry_or_duplicate(tmp_pa
     class Process:
         signalled = False
 
-        def poll(self) -> None:
-            return None
+        def poll(self) -> int | None:
+            return 0 if self.signalled else None
 
         def send_signal(self, _signal: int) -> None:
             self.signalled = True
@@ -553,7 +558,7 @@ def test_tunnel_timeout_and_port_conflict_fail_without_retry_or_duplicate(tmp_pa
             return 0
 
         def terminate(self) -> None:
-            pass
+            self.signalled = True
 
         def kill(self) -> None:
             pass
@@ -638,17 +643,18 @@ def test_child_environment_is_allowlisted() -> None:
     environment = child_environment(
         "synthetic-key",
         {
-            "SYSTEMROOT": "C:\\Windows",
+            "SYSTEMROOT": "X:\\Windows",
             "PATH": "must-not-be-inherited",
             "UNRELATED_SECRET": "must-not-be-inherited",
         },
     )
     assert environment == {
-        "SYSTEMROOT": "C:\\Windows",
+        "SYSTEMROOT": "X:\\Windows",
         "CONTROL_PLANE_API_KEY": "synthetic-key",
     }
 
 
+@pytest.mark.skipif(os.name != "nt", reason="requires a real Windows named mutex")
 def test_windows_named_mutex_prevents_a_second_launcher() -> None:
     from easy_finance.desktop.singleton import WindowsSingleton
 
@@ -784,6 +790,7 @@ def test_scheduled_refresh_atomically_requires_current_local_access(tmp_path) ->
         tmp_path / "coord.json", clock=lambda: 1_000.0,
         monotonic_clock=lambda: monotonic_now,
     )
+    coordinator.set_access_control_enabled(True)
     coordinator.set_access(
         os.getpid(), 2_000.0, "AUTHORIZED", _process_start_time(os.getpid()),
         200.0, access_id="grant-1",
@@ -807,6 +814,7 @@ def test_scheduled_refresh_atomically_requires_current_local_access(tmp_path) ->
 
 def test_mcp_approval_keeps_request_pending_when_grant_changed(tmp_path) -> None:
     coordinator = LocalSyncCoordinator(tmp_path / "coord.json")
+    coordinator.set_access_control_enabled(True)
     request = coordinator.request_from_mcp(locally_enabled=True)
     assert request["accepted"] is True
 
@@ -840,10 +848,16 @@ def test_sync_finalization_runs_even_when_resource_monitor_fails(monkeypatch, tm
     app._sync_result = None
     app._sync_completed = Event()
     app.access = SimpleNamespace(mark_auth_required=lambda **_kwargs: None)
-    app.scheduler = SimpleNamespace(require_auth=lambda: None, clear_auth_required=lambda: None)
+    app.scheduler = SimpleNamespace(
+        require_auth=lambda: None, clear_auth_required=lambda: None, clear_blocked=lambda: None
+    )
     app._on_ui = lambda callback: None
     app._notify = lambda *_args, **_kwargs: None
     monkeypatch.setattr(desktop_app, "SyncResourceMonitor", BrokenMonitor)
+    monkeypatch.setattr(
+        "easy_finance.services.tbank_capture.capture_with_browser",
+        lambda **_kwargs: {"capture_stopped": True, "stop_reason": "browser_error"},
+    )
 
     app._run_manual_sync()
 
@@ -898,3 +912,14 @@ def test_valid_empty_response_is_distinct_from_no_response() -> None:
         "status": "partial", "accounts": 0, "operations_received_this_sync": 0,
         "operations_response_received": True,
     })
+
+
+def test_local_access_is_enabled_until_explicitly_disabled(tmp_path) -> None:
+    from easy_finance.desktop.settings import DesktopSettings
+
+    settings = DesktopSettings(tmp_path / "settings.json")
+    assert settings.access_control_enabled() is True
+    settings.set_access_control_enabled(False)
+    assert settings.access_control_enabled() is False
+    settings.path.write_text("{", encoding="utf-8")
+    assert settings.access_control_enabled() is True

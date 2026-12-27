@@ -222,7 +222,12 @@ def test_queued_reminder_rechecks_episode_after_bot_identity(
     monkeypatch.setattr(desktop_controller, "threading", SimpleNamespace(
         Event=threading.Event, Lock=threading.Lock, Thread=DeferredThread,
     ))
-    monkeypatch.setattr(desktop_controller, "asyncio", SimpleNamespace(run=run_inline))
+    async def wait_for(awaitable, *, timeout):
+        return await awaitable
+
+    monkeypatch.setattr(
+        desktop_controller, "asyncio", SimpleNamespace(run=run_inline, wait_for=wait_for)
+    )
     monkeypatch.setattr(aiogram_adapter, "Bot", FakeBot)
     monkeypatch.setattr(aiogram_adapter, "AiohttpSession", lambda **_kwargs: object())
     monkeypatch.setattr(aiogram_adapter, "suppress_sensitive_library_logs", lambda: None)

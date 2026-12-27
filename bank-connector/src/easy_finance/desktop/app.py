@@ -5,14 +5,18 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sqlite3
 import threading
 import time
 import webbrowser
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
+from queue import Empty, Queue
 from tkinter import (
     BooleanVar,
+    Canvas,
     StringVar,
     Tk,
     Toplevel,
@@ -22,10 +26,13 @@ from tkinter import (
     ttk,
 )
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pystray  # type: ignore[import-untyped]
 from PIL import Image, ImageDraw
 
+from easy_finance.account_targets import PRIORITY_ACCOUNTS
+from easy_finance.auth.browser_diagnostics import safe_browser_diagnostic
 from easy_finance.auth.policy import (
     AuthorizationPolicy,
     AuthorizationSource,
@@ -41,12 +48,14 @@ from easy_finance.desktop.autostart import (
     is_autostart_enabled,
     refresh_autostart_registration,
 )
-from easy_finance.desktop.bank_auth_notifications import (
-    BANK_AUTH_MESSAGE,
-    AuthNotificationPolicy,
-    bank_auth_episode_id,
-)
+from easy_finance.desktop.bank_auth_notifications import BANK_AUTH_MESSAGE, AuthNotificationPolicy
 from easy_finance.desktop.credentials import CredentialPurpose, CredentialStore
+from easy_finance.desktop.mcp_connection_guard import (
+    REGION_MESSAGE,
+    REGION_REASON,
+    McpConnectionGuard,
+)
+from easy_finance.desktop.overview import format_financial_overview, format_overview_summary
 from easy_finance.desktop.runtime_diagnostics import record_runtime_event
 from easy_finance.desktop.settings import DesktopSettings
 from easy_finance.desktop.singleton import WindowsSingleton
@@ -62,11 +71,19 @@ from easy_finance.desktop.sync_scheduler import (
     SchedulerStatus,
     SyncMode,
 )
+from easy_finance.desktop.sync_summary import (
+    scheduled_time_available,
+    scheduler_explanation,
+    sync_notice,
+)
 from easy_finance.desktop.telegram.desktop_adapter import CachedOperationalStatusProvider
 from easy_finance.desktop.telegram.desktop_controller import TelegramDesktopController
 from easy_finance.desktop.telegram.handlers import OperationalSnapshot
+from easy_finance.desktop.telegram.notifications import NotificationKind, OperationalNotifications
 from easy_finance.desktop.telegram.runtime import TelegramState
 from easy_finance.desktop.tunnel import TunnelManager
+from easy_finance.financial_domain.orchestrator import FlowQuery, analyze_flows
+from easy_finance.services.financial_reader import FinancialSQLiteReader
 from easy_finance.storage.repository import SQLiteRepository
 
 _UI_ERROR_MESSAGES = {
@@ -138,6 +155,11 @@ _ACTIVITY_EVENT_LABELS = {
     "access_granted": "Допуск выдан", "access_renewed": "Допуск продлён",
     "access_expired": "Допуск истёк", "access_revoked": "Допуск отозван",
     "access_reset": "Допуск сброшен", "access_error": "Ошибка допуска",
+    "telegram_bank_auth_sent": "Telegram: напоминание отправлено",
+    "telegram_bank_auth_failed": "Telegram: напоминание не отправлено",
+    "telegram_notification_sent": "Telegram: уведомление отправлено",
+    "telegram_notification_failed": "Telegram: уведомление не отправлено",
+    "telegram_sync_notification": "Telegram: уведомление о синхронизации",
     "telegram_started": "Telegram запущен", "telegram_connected": "Telegram подключён",
     "telegram_retry": "Повтор подключения Telegram", "telegram_stopped": "Telegram остановлен",
     "telegram_failed": "Ошибка Telegram", "telegram_owner_denied": "Telegram: отказ владельцу",
@@ -151,8 +173,12 @@ _ACTIVITY_STATUS_LABELS = {
     "required": "Требуется действие", "abandoned": "Прервано", "skipped": "Пропущено",
     "completed": "Обработано", "expired": "Истёк", "revoked": "Отозван",
     "reset": "Сброшен", "retrying": "Повтор", "stopped": "Остановлен",
+    "queued": "В очереди", "sent": "Отправлено", "suppressed": "Подавлено",
 }
 _ACTIVITY_REASON_LABELS = {
+    "disabled": "Уведомления выключены", "quiet_hours": "Тихие часы",
+    "access_unavailable": "Проверка доступа не пройдена",
+    "worker_unavailable": "Обработчик недоступен",
     "awaiting_local_confirmation": "Ожидает локальной обработки",
     "local_permission_disabled": "Запросы MCP выключены", "already_running": "Уже выполняется",
     "rate_limited": "Действует ограничение частоты", "user_paused": "Синхронизация приостановлена",
@@ -247,11 +273,19 @@ _SYNC_STATE_LABELS = {
 _ACCESS_STATE_LABELS = {
     "GRANTED": "Разрешён", "AUTHORIZED": "Разрешён", "LOCKED": "Закрыт", "REVOKED": "Отозван",
     "EXPIRED": "Истёк", "AUTH_REQUIRED": "Требуется авторизация",
+    "DISABLED": "Управление выключено",
 }
 _ACCESS_REASON_LABELS = {
     "coordinator_busy": "координатор временно занят",
     "state_unavailable": "состояние допуска недоступно",
     "invalid_state": "состояние допуска повреждено",
+}
+_MCP_RETRY_REASONS = {
+    "tunnel_not_owned": "Принадлежность Tunnel не подтверждена.",
+    "tunnel_stop_failed": "Не удалось остановить Tunnel.",
+    "tunnel_start_failed": "Не удалось запустить Tunnel.",
+    "unsupported_country_region_territory": "Региональный отказ.",
+    "control_plane_poll_timeout": "Нет свежего успешного poll.",
 }
 _TRANSPORT_LABELS = {"ready": "Готов", "not_ready": "Не готов", "unavailable": "Недоступен"}
 _LAUNCH_STARTED = time.perf_counter()
@@ -470,7 +504,10 @@ class DesktopApplication:
             self.database.parent / "desktop-sync-state.json",
             ttl_seconds=self.settings.ttl_seconds(),
         )
-        self.access = AccessManager(self.coordinator, initialize=True)
+        self.access = AccessManager(
+            self.coordinator, initialize=self.settings.access_control_enabled()
+        )
+        self.telegram_status_provider = CachedOperationalStatusProvider()
         self.scheduler = AutonomousSyncScheduler(
             sync_action=self._scheduled_sync,
             access_allowed=self._scheduler_access_allowed,
@@ -482,14 +519,26 @@ class DesktopApplication:
         self._scheduler_state_changed(SchedulerStatus("waiting"))
         self.credentials = CredentialStore()
         self.tunnel = TunnelManager(key_provider=self.credentials.get)
+        self.mcp_guard = McpConnectionGuard(
+            self.tunnel, self.database.parent / "mcp-connection-guard.json",
+            enabled=self.settings.suspend_mcp_on_region_rejection,
+        )
+        self._mcp_retry_running = False
+        self._region_notified = False
         self._bank_auth_notifications = AuthNotificationPolicy()
+        self._telegram_notifications = OperationalNotifications()
+        self._last_telegram_binding = self.settings.telegram_owner_binding()
         self._last_bank_auth_episode: str | None = None
-        self.telegram_status_provider = CachedOperationalStatusProvider()
         self.telegram = TelegramDesktopController(
             settings=self.settings,
             credentials=self.credentials,
             coordinator=self.coordinator,
             status_provider=self.telegram_status_provider,
+            database=self.database,
+            sync_preferences=self._telegram_sync_preferences,
+            set_sync_preferences=self._set_telegram_sync_preferences,
+            set_sync_paused=self._set_telegram_sync_paused,
+            request_sync=self._request_telegram_sync,
         )
         self.icon: pystray.Icon | None = None
         self._closed = False
@@ -504,6 +553,7 @@ class DesktopApplication:
         self._overview_label: ttk.Label | None = None
         self._overview_access_label: ttk.Label | None = None
         self._settings_access_label: ttk.Label | None = None
+        self._mcp_settings_status: ttk.Label | None = None
         self._access_tick_id: str | None = None
         self._telegram_status_tick_id: str | None = None
         self._telegram_status_probe_lock = threading.Lock()
@@ -511,6 +561,7 @@ class DesktopApplication:
         self._telegram_control_lock = threading.Lock()
         self._telegram_control_thread: threading.Thread | None = None
         self._telegram_status_label: ttk.Label | None = None
+        self._telegram_delivery_label: ttk.Label | None = None
         self._telegram_pairing_label: ttk.Label | None = None
         self._telegram_pending_prompt_user: int | None = None
         self._access_warning_sent_for: str | None = None
@@ -522,10 +573,27 @@ class DesktopApplication:
         self._sync_result: dict[str, object] | None = None
         self._runtime_events_path = self.database.parent / "desktop-runtime-events.json"
 
+    def _telegram_sync_preferences(self) -> tuple[SyncMode, int, bool]:
+        return (self.settings.sync_mode(), self.settings.sync_interval_seconds(),
+                self.settings.automatic_sync_paused())
+
+    def _set_telegram_sync_preferences(self, mode: SyncMode, interval_seconds: int) -> None:
+        self.settings.set_sync(mode, interval_seconds)
+        self.scheduler.configure(mode, interval_seconds)
+        self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
+
+    def _set_telegram_sync_paused(self, paused: bool) -> None:
+        self.settings.set_automatic_sync_paused(paused)
+        self.scheduler.set_paused(paused)
+        self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
+
     def _scheduler_access_allowed(self) -> bool:
+        if not self.settings.access_control_enabled():
+            return not self.settings.automatic_sync_paused()
         status = self.access.status()
         access_state = getattr(status.state, "value", status.state)
         cached_status = self.telegram_status_provider.snapshot()
+        scheduler = self.scheduler.snapshot()
         self.telegram_status_provider.update(OperationalSnapshot(
             desktop_running=cached_status.desktop_running,
             mcp_ready=cached_status.mcp_ready,
@@ -535,6 +603,12 @@ class DesktopApplication:
             ),
             last_sync_at=cached_status.last_sync_at,
             last_sync_outcome=cached_status.last_sync_outcome,
+            last_sync_notice=cached_status.last_sync_notice,
+            scheduler_state=scheduler.state,
+            sync_mode=scheduler.mode,
+            sync_interval_seconds=scheduler.interval_seconds,
+            sync_paused=scheduler.paused,
+            next_sync_at=scheduler.next_scheduled_sync_at,
         ))
         if status.reason_code == "coordinator_busy":
             raise CoordinatorBusy("sync coordination is temporarily busy")
@@ -543,11 +617,13 @@ class DesktopApplication:
         return status.pass_access_on and not self.settings.automatic_sync_paused()
 
     def _scheduler_state_changed(self, status: SchedulerStatus) -> None:
+        self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
         try:
             self.coordinator.set_scheduler(
                 status.state,
                 self.scheduler.next_scheduled_sync_at.timestamp()
                 if hasattr(self, "scheduler") else None,
+                status.reason,
             )
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             pass
@@ -562,7 +638,10 @@ class DesktopApplication:
         self._last_scheduler_event = key
 
     def start(self) -> None:
-        if not self.credentials.get() and not self.tunnel.check_health().ready:
+        if (
+            not self.mcp_guard.blocked
+            and not self.credentials.get() and not self.tunnel.check_health().ready
+        ):
             secret = simpledialog.askstring(
                 "Настройка Easy Finance",
                 "Введите ограниченный Tunnel API Key. Ключ будет сохранён в "
@@ -575,8 +654,8 @@ class DesktopApplication:
                 return
             self.credentials.set(secret)
             secret = ""
-        state = self.tunnel.start()
-        if state.status != "ready":
+        state = self.mcp_guard.start()
+        if state.status not in {"ready", "region_blocked"}:
             messagebox.showwarning(
                 "Туннель Easy Finance",
                 f"Состояние туннеля: {state.status}. Если локальный порт занят, "
@@ -587,6 +666,7 @@ class DesktopApplication:
         self.scheduler.start()
         self._schedule_access_tick()
         self._start_telegram()
+        threading.Thread(target=self._monitor_mcp_region, daemon=True).start()
         record_runtime_event(
             self._runtime_events_path,
             phase="ready",
@@ -597,6 +677,108 @@ class DesktopApplication:
         self.root.after(1500, self._poll_mcp_request)
         self.root.after(1500, self._poll_bank_auth_notifications)
         self.root.mainloop()
+
+    def _monitor_mcp_region(self) -> None:
+        while not self.mcp_guard.closing.is_set():
+            try:
+                previous = self.mcp_guard.external_status
+                previous_stop_failed = self.mcp_guard.stop_failed
+                blocked = self.mcp_guard.check()
+                observation = self.mcp_guard.last_observation
+                if observation.http_status == 403 and observation.regional:
+                    if not self._region_notified:
+                        self._region_notified = True
+                        self._on_ui(lambda: self._notify(REGION_MESSAGE, force=True))
+                elif self.mcp_guard.external_status == "available":
+                    self._region_notified = False
+                recovery = self.mcp_guard.recover_if_due()
+                if recovery is not None:
+                    self.coordinator.activity_record(
+                        "mcp_connection_checked", "system", "success" if recovery else "failed",
+                        reason=self.mcp_guard.last_retry_reason,
+                        build_id=get_build_info().build_id,
+                    )
+                    self._on_ui(lambda: self._mcp_guard_changed(notify=False))
+                if blocked:
+                    self.coordinator.activity_record(
+                        "mcp_region_blocked", "system", "required",
+                        reason=REGION_REASON, build_id=get_build_info().build_id,
+                    )
+                if (
+                    blocked or previous != self.mcp_guard.external_status
+                    or previous_stop_failed != self.mcp_guard.stop_failed
+                ):
+                    def update_guard(notify: bool = False) -> None:
+                        self._mcp_guard_changed(notify=notify)
+
+                    self._on_ui(update_guard)
+            except Exception:
+                # Tunnel diagnostics must not interrupt Desktop or the scheduler.
+                pass
+            self.mcp_guard.closing.wait(5)
+
+    def _mcp_guard_changed(self, *, notify: bool = True) -> None:
+        if notify and self.mcp_guard.blocked:
+            self._notify(
+                REGION_MESSAGE if not self.mcp_guard.stop_failed else
+                "Региональный отказ MCP. Не удалось остановить проверенный Tunnel."
+                , force=True,
+            )
+        self._refresh_overview()
+        label = getattr(self, "_mcp_settings_status", None)
+        if label is not None and label.winfo_exists():
+            label.configure(text=self._mcp_guard_message())
+
+    def _mcp_guard_message(self) -> str:
+        retry_reason = _MCP_RETRY_REASONS.get(self.mcp_guard.last_retry_reason)
+        if retry_reason and self.mcp_guard.external_status != "available":
+            return f"Переподключение MCP не подтверждено. {retry_reason}"
+        if not self.mcp_guard.blocked:
+            return {
+                "rate_limited": "Внешний MCP: ограничение запросов HTTP 429.",
+                "forbidden": "Внешний MCP: HTTP 403, причина не классифицирована.",
+                "available": "Control plane: последний poll успешен.",
+                "disconnected": "Control plane: соединение потеряно. Проверьте Tunnel.",
+            }.get(self.mcp_guard.external_status, "Внешний MCP: доступность неизвестна.")
+        if self.mcp_guard.stop_failed:
+            return "Региональный отказ MCP. Не удалось остановить проверенный Tunnel."
+        return REGION_MESSAGE
+
+    def _check_mcp_connection(self, *, reconnect: bool = False) -> None:
+        if self._mcp_retry_running or (not reconnect and not self.mcp_guard.blocked):
+            return
+        self._mcp_retry_running = True
+
+        def run() -> None:
+            try:
+                success = self.mcp_guard.retry(reconnect=reconnect)
+                self.coordinator.activity_record(
+                    "mcp_connection_checked", "system", "success" if success else "failed",
+                    reason=self.mcp_guard.last_retry_reason,
+                    build_id=get_build_info().build_id,
+                )
+            except Exception:
+                success = False
+            def finish() -> None:
+                self._mcp_retry_running = False
+                self._notify(
+                    "Control plane подтвердил успешный poll." if success else
+                    "Не удалось подтвердить подключение MCP. Причина: "
+                    + _MCP_RETRY_REASONS.get(
+                        self.mcp_guard.last_retry_reason, "Проверьте состояние Tunnel."
+                    ),
+                    force=True,
+                )
+                self._refresh_overview()
+                label = getattr(self, "_mcp_settings_status", None)
+                if label is not None and label.winfo_exists():
+                    label.configure(text=self._mcp_guard_message())
+            self._on_ui(finish)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _reconnect_mcp(self) -> None:
+        self._check_mcp_connection(reconnect=True)
 
     def _start_telegram(self) -> None:
         try:
@@ -648,12 +830,16 @@ class DesktopApplication:
         """Probe local components off Tk; publish only a cached immutable snapshot."""
         try:
             self.telegram.reconcile_bot_identity()
+            self.telegram.scan_financial_notifications()
         except Exception:
             pass
         try:
-            access = self.access.status()
-            access_state = getattr(access.state, "value", access.state)
-            remaining = access.remaining_seconds if access.pass_access_on else None
+            if self.settings.access_control_enabled():
+                access = self.access.status()
+                access_state = getattr(access.state, "value", access.state)
+                remaining = access.remaining_seconds if access.pass_access_on else None
+            else:
+                access_state, remaining = "DISABLED", None
         except Exception:
             access_state, remaining = "UNKNOWN", None
         try:
@@ -679,6 +865,7 @@ class DesktopApplication:
             "success", "partial", "failed", "auth_required",
         }:
             outcome = None
+        scheduler = self.scheduler.snapshot()
         self.telegram_status_provider.update(OperationalSnapshot(
             desktop_running=not self._closed,
             mcp_ready=mcp_ready,
@@ -686,6 +873,15 @@ class DesktopApplication:
             access_remaining_seconds=remaining,
             last_sync_at=last_sync_at,
             last_sync_outcome=outcome,
+            last_sync_notice=(
+                sync_notice(coordinator_state["last_sync_notice"])
+                if isinstance(coordinator_state.get("last_sync_notice"), dict) else None
+            ),
+            scheduler_state=scheduler.state,
+            sync_mode=scheduler.mode,
+            sync_interval_seconds=scheduler.interval_seconds,
+            sync_paused=scheduler.paused,
+            next_sync_at=scheduler.next_scheduled_sync_at,
         ))
     def _refresh_telegram_status(self) -> None:
         """Render current snapshots on Tk; this method performs no I/O or joins."""
@@ -694,6 +890,20 @@ class DesktopApplication:
             self.icon.title = self._tray_access_tooltip()
 
     def _update_telegram_settings_labels(self) -> None:
+        delivery_label = self._telegram_delivery_label
+        if delivery_label is not None and delivery_label.winfo_exists():
+            delivered, reason = self.telegram.delivery_status
+            timestamp = (datetime.fromtimestamp(delivered).astimezone().strftime("%d.%m.%Y %H:%M")
+                         if delivered else "нет данных")
+            reasons = {"unknown": "результат отправки неизвестен", "failed": "ошибка доставки",
+                       "rate_limited": "ограничение Telegram", "network_error": "ошибка сети",
+                       "server_error": "ошибка сервера",
+                       "binding_unconfirmed": "привязка счёта не подтверждена",
+                       "snapshot_mismatch": "снимок баланса не совпал",
+                       "snapshot_unavailable": "снимок баланса недоступен"}
+            delivery_label.configure(
+                text=f"Последняя доставка: {timestamp} · {reasons.get(reason or '', 'без ошибок')}"
+            )
         status_label = self._telegram_status_label
         if status_label is not None and status_label.winfo_exists():
             snapshot = self.telegram.worker.snapshot()
@@ -873,6 +1083,8 @@ class DesktopApplication:
         return f"Причина: {reason}"
 
     def _access_summary(self) -> str:
+        if not self.settings.access_control_enabled():
+            return "Управление локальным доступом выключено"
         status = self.access.status()
         state_value = getattr(status.state, "value", status.state)
         state = _activity_label(_ACCESS_STATE_LABELS, state_value)
@@ -910,6 +1122,26 @@ class DesktopApplication:
     def _access_tick(self) -> None:
         self._access_tick_id = None
         if self._closed:
+            return
+        if not self.settings.access_control_enabled():
+            if (
+                self._overview_access_label is not None
+                and self._overview_access_label.winfo_exists()
+            ):
+                self._overview_access_label.configure(text=self._access_summary())
+            if (
+                self._settings_access_label is not None
+                and self._settings_access_label.winfo_exists()
+            ):
+                self._settings_access_label.configure(text=self._access_summary())
+            if self.icon is not None:
+                try:
+                    self.icon.title = (
+                        f"{self._tray_access_tooltip()} | Управление доступом выключено"
+                    )[:127]
+                except Exception:
+                    pass
+            self._schedule_access_tick()
             return
         status = self.access.status()
         expiry_key = getattr(status, "grant_id", None)
@@ -956,11 +1188,23 @@ class DesktopApplication:
             return
         self._launch_sync_thread()
 
+    def _request_telegram_sync(self) -> bool:
+        accepted = self.scheduler.request_sync(clear_blocked=True)
+        self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
+        return accepted
+
+    def _report_telegram_outage(self) -> None:
+        # A failed or disabled desktop toast must not hide a later recovery.
+        self._telegram_notifications.confirm_telegram_disconnect()
+        self._try_notify("Связь Telegram потеряна.")
+
     def _scheduled_sync(self) -> bool | str:
-        access_status = self.access.status()
-        grant_id = access_status.grant_id
-        if not access_status.pass_access_on or not grant_id:
-            return "RETRY_LATER"
+        grant_id = ""
+        if self.settings.access_control_enabled():
+            access_status = self.access.status()
+            if not access_status.pass_access_on or not access_status.grant_id:
+                return "RETRY_LATER"
+            grant_id = access_status.grant_id
         try:
             state = self.coordinator.status(last_sync_at=None)
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
@@ -975,7 +1219,7 @@ class DesktopApplication:
             return True
         try:
             started = self.coordinator.begin_scheduled_refresh(
-                expected_access_id=grant_id
+                expected_access_id=grant_id or None
             )
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             return "RETRY_LATER"
@@ -987,9 +1231,10 @@ class DesktopApplication:
             except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
                 return "RETRY_LATER"
             # The grant can change between the UI snapshot and the atomic begin.
-            current_access = self.access.status()
-            if not current_access.pass_access_on or current_access.grant_id != grant_id:
-                return "RETRY_LATER"
+            if self.settings.access_control_enabled():
+                current_access = self.access.status()
+                if not current_access.pass_access_on or current_access.grant_id != grant_id:
+                    return "RETRY_LATER"
             return True
         self._sync_result = None
         self._run_manual_sync(
@@ -1004,21 +1249,58 @@ class DesktopApplication:
             return
         try:
             state = self.coordinator.status(last_sync_at=None)
-            episode = bank_auth_episode_id(state.get("bank_auth_episode"))
-            if episode != self._last_bank_auth_episode:
+            binding = self.settings.telegram_owner_binding()
+            if binding != self._last_telegram_binding:
+                self._telegram_notifications.reset()
+                self._bank_auth_notifications.defer_telegram()
+                self._last_telegram_binding = binding
+            episode = state.get("bank_auth_episode")
+            episode_id = episode if isinstance(episode, str) else None
+            if episode_id != self._last_bank_auth_episode:
                 self.telegram.cancel_bank_auth_notification()
-                self._last_bank_auth_episode = episode
+                self._last_bank_auth_episode = episode_id
             desktop_due, telegram_due = self._bank_auth_notifications.due(
-                episode,
+                episode_id,
                 now=time.monotonic(),
-                telegram_available=bool(episode) and self.telegram.can_notify_bank_auth(),
+                telegram_available=(
+                    bool(episode_id)
+                    and self.settings.telegram_notification_enabled(NotificationKind.BANK_AUTH)
+                    and self.telegram.can_notify_bank_auth()
+                ),
             )
             if desktop_due:
                 self._notify(BANK_AUTH_MESSAGE, force=True)
-            if telegram_due and episode is not None:
-                if not self.telegram.queue_bank_auth_notification(episode):
+            if telegram_due and episode_id is not None:
+                if not self.telegram.queue_bank_auth_notification(episode_id):
                     self._bank_auth_notifications.defer_telegram()
+            self._telegram_notifications.observe(
+                state, authorized=self.access.status().pass_access_on,
+            )
+            telegram_outage = self._telegram_notifications.observe_channels(
+                mcp_ready=self.telegram_status_provider.snapshot().mcp_ready,
+                telegram_healthy=self.telegram.worker.snapshot().is_healthy(),
+            )
+            if telegram_outage:
+                self._report_telegram_outage()
+            self._telegram_notifications.dispatch_next(
+                enabled=self.settings.telegram_notification_enabled,
+                available=self.telegram.can_notify_bank_auth,
+                enqueue=lambda kind: self.telegram.queue_notification(
+                    kind, text=self._telegram_notifications.notice()
+                    if kind is NotificationKind.SYNC_FAILED else None,
+                ),
+                sync_enqueue=lambda kind, sequence: self.telegram.queue_notification(
+                    kind, text=self._telegram_notifications.notice(), notification_key=sequence,
+                    sync_run_id=self._telegram_notifications.sync_run_id(),
+                    balance_sync_id=self._telegram_notifications.balance_sync_id(),
+                    new_sync_state=self._telegram_notifications.sync_state_changed(),
+                    sync_outcome=self._telegram_notifications.sync_outcome(),
+                ),
+            )
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+            pass
+        except Exception:
+            # Notification failures must not interrupt Desktop or synchronization.
             pass
         finally:
             if not self._closed:
@@ -1037,7 +1319,7 @@ class DesktopApplication:
                         self._sync_result is not None
                         and self._sync_result.get("last_error_code") == "invalid_credentials"
                     )
-                    if not is_invalid_credentials:
+                    if not is_invalid_credentials and not state.get("bank_auth_episode"):
                         self._notify(
                             "Требуется ручной вход: запустите синхронизацию из трея. "
                             + self._completion_message(self._sync_result)
@@ -1050,17 +1332,21 @@ class DesktopApplication:
                 automatic_mode = self.settings.sync_mode() in {
                     SyncMode.HYBRID, SyncMode.ON_DEMAND,
                 }
-                access_status = self.access.status()
+                access_status = (
+                    self.access.status() if self.settings.access_control_enabled() else None
+                )
                 access_reason = getattr(access_status, "reason_code", None)
+                access_allowed = access_status is None or (
+                    access_status.pass_access_on and bool(access_status.grant_id)
+                )
                 automatic_allowed = (
                     automatic_mode
                     and self.settings.allow_mcp_refresh_requests()
                     and not self.settings.automatic_sync_paused()
                     and not state.get("manual_authorization_required")
-                    and access_status.pass_access_on
-                    and bool(access_status.grant_id)
+                    and access_allowed
                 )
-                if access_reason in {
+                if not access_allowed and access_reason in {
                     "coordinator_busy", "state_unavailable",
                 }:
                     # Preserve the queued request and retry it on the next UI poll.
@@ -1068,7 +1354,9 @@ class DesktopApplication:
                 if automatic_allowed:
                     if self.coordinator.begin_manual_refresh(
                         approve_mcp_request=True,
-                        expected_access_id=access_status.grant_id,
+                        expected_access_id=(
+                            access_status.grant_id if access_status is not None else None
+                        ),
                     ):
                         self._last_request_id = str(request_id)
                         self._launch_sync_thread(
@@ -1084,7 +1372,7 @@ class DesktopApplication:
                         reason = "local_permission_disabled"
                     elif access_reason:
                         reason = access_reason
-                    elif not access_status.pass_access_on:
+                    elif not access_allowed:
                         reason = "local_access_required"
                     else:
                         reason = "user_declined"
@@ -1339,19 +1627,80 @@ class DesktopApplication:
         window = Toplevel(self.root)
         self._overview_window = window
         window.title("Easy Finance — Состояние")
-        window.resizable(False, False)
+        window.geometry("840x620")
+        window.minsize(740, 400)
+        window.resizable(True, True)
         window.bind("<Destroy>", lambda event: setattr(self, "_overview_window", None)
                     if event.widget is window else None)
-        self._overview_label = ttk.Label(window, justify="left", padding=16)
-        self._overview_label.pack(fill="both", expand=True)
+        window.bind("<Configure>", self._resize_overview_label)
+        body = ttk.Frame(window)
+        body.pack(fill="both", expand=True)
+        canvas = Canvas(body, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        self._overview_label = ttk.Label(canvas, justify="left", padding=16, wraplength=760)
+        item = canvas.create_window(0, 0, anchor="nw", window=self._overview_label)
+        self._overview_label.bind(
+            "<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(item, width=event.width))
         self._overview_access_label = ttk.Label(window, justify="left", padding=(16, 0, 16, 12))
         self._overview_access_label.pack(fill="x")
         controls = ttk.Frame(window, padding=(12, 0, 12, 12))
         controls.pack(fill="x")
         ttk.Button(controls, text="Обновить", command=self._refresh_overview).pack(side="left")
+        ttk.Button(controls, text="Итог месяца", command=self._show_monthly_financial_summary).pack(
+            side="left", padx=8
+        )
         self._overview_pause_button = ttk.Button(controls, command=self._toggle_scheduler_pause)
         self._overview_pause_button.pack(side="left", padx=8)
+        self._mcp_check_button = ttk.Button(
+            controls, text="Проверить подключение", command=self._check_mcp_connection,
+        )
+        self._mcp_check_button.pack(side="left", padx=8)
+        ttk.Button(controls, text="Переподключить MCP", command=self._reconnect_mcp).pack(
+            side="left", padx=8,
+        )
         self._refresh_overview()
+
+    def _show_monthly_financial_summary(self) -> None:
+        """Calculate a read-only classified summary away from the Tk thread."""
+        window = Toplevel(self.root)
+        window.title("Easy Finance — Итог месяца")
+        label = ttk.Label(window, text="Рассчитываю итог…", padding=16, justify="left")
+        label.pack(fill="both", expand=True)
+        results: Queue[str] = Queue(maxsize=1)
+        zone = self.settings.telegram_preferences()[3]
+
+        def calculate() -> None:
+            try:
+                today = datetime.now(ZoneInfo(zone)).date()
+                query = FlowQuery(today.replace(day=1), today + timedelta(days=1), zone)
+                batch = FinancialSQLiteReader(self.database).load_flows((query,))[0]
+                results.put(format_financial_overview(analyze_flows(batch)))
+            except Exception:
+                results.put("Финансовый итог временно недоступен.")
+
+        def display() -> None:
+            if not window.winfo_exists():
+                return
+            try:
+                label.configure(text=results.get_nowait())
+            except Empty:
+                window.after(100, display)
+
+        threading.Thread(target=calculate, name="EasyFinanceMonthlySummary", daemon=True).start()
+        window.after(100, display)
+
+    def _resize_overview_label(self, event: object) -> None:
+        if getattr(event, "widget", None) is not self._overview_window:
+            return
+        label = self._overview_label
+        if label is not None and label.winfo_exists():
+            width = getattr(event, "width", 700)
+            label.configure(wraplength=max(420, int(width) - 48))
 
     def _refresh_overview(self) -> None:
         label = getattr(self, "_overview_label", None)
@@ -1366,38 +1715,72 @@ class DesktopApplication:
         except Exception:
             accounts = operations = None
         build = get_build_info()
-        def receipt(item: dict[str, Any] | None, key: str) -> str:
-            return str(item.get(key) or "нет ответа") if item else "нет ответа"
+        def receipt(item: dict[str, Any] | None, dataset: str) -> str:
+            if item is None:
+                return "нет записей"
+            status = _activity_label(_SYNC_STATE_LABELS, item.get(f"{dataset}_status"))
+            stamp = _local_activity_timestamp(item.get(f"{dataset}_received_at"))
+            if stamp == "—":
+                stamp = "время не записано"
+            return f"{status} · {stamp}"
+
         next_sync = state.get("next_scheduled_sync_epoch")
         next_text = (
-            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(next_sync)))
-            if isinstance(next_sync, (int, float)) else "не назначен"
+            time.strftime("%d.%m.%Y %H:%M:%S", time.localtime(float(next_sync)))
+            if isinstance(next_sync, (int, float)) and scheduled_time_available(
+                state, mode=self.settings.sync_mode().value,
+                paused=self.settings.automatic_sync_paused(),
+            ) else "не назначен"
         )
         mcp_history = self.coordinator.activity_events(limit=100, source="mcp")
         last_mcp = next(
             (item for item in mcp_history if item.get("event_type") == "mcp_handler_completed"),
             None,
         )
+        browser_diagnostic = safe_browser_diagnostic(state.get("last_sync_browser_diagnostic"))
+        navigation_error = browser_diagnostic.get("navigation_error")
+        browser_line = (
+            f"Навигация Firefox: {navigation_error} "
+            f"({browser_diagnostic.get('stage', 'этап неизвестен')})"
+            if navigation_error else "Навигация Firefox: ошибок не записано"
+        )
         last_source = _activity_label(_ACTIVITY_SOURCE_LABELS, state.get("last_sync_source"))
         last_outcome = _activity_label(
             _SYNC_STATE_LABELS, state.get("last_sync_outcome") or state.get("sync_state")
         )
-        label.configure(text="\n".join((
-            f"Последний запуск: {last_source} / {last_outcome}",
-            f"Планировщик: {_activity_label(_SYNC_STATE_LABELS, state.get('scheduler_state'))}",
-            f"Счета: {receipt(accounts, 'accounts_received_at')}",
-            f"Operations: {receipt(operations, 'operations_received_at')}",
-            f"Следующий запуск: {next_text}",
-            "MCP transport: " + _activity_label(
+        explanation = scheduler_explanation(state)
+        notice = state.get("last_sync_notice")
+        notice_text = sync_notice(notice) if isinstance(notice, dict) else ""
+        summary = format_overview_summary(
+            sync=f"Последний запуск: {last_source} / {last_outcome}" + (
+                "\n" + notice_text if notice_text else ""
+            ),
+            browser=browser_line,
+            scheduler=(
+                "Планировщик: "
+                + _activity_label(_SYNC_STATE_LABELS, state.get("scheduler_state"))
+                + (f" · {explanation}" if explanation else "")
+            ),
+            next_sync=f"Следующий запуск: {next_text}",
+            accounts=f"Счета: {receipt(accounts, 'accounts')}",
+            operations=f"Операции: {receipt(operations, 'operations')}",
+            tunnel="Локальный Tunnel: " + _activity_label(
                 _TRANSPORT_LABELS, connection.status,
             ),
-            "Последний MCP handler: " + (
+            local_mcp="Локальный MCP: " + ("готов" if connection.ready else "не готов"),
+            external_mcp="Внешний доступ MCP: подтверждается вызовом из клиента.",
+            guard=self._mcp_guard_message(),
+            last_mcp="Последний MCP handler: " + (
                 f"{_local_activity_timestamp(last_mcp.get('occurred_at'))}; "
                 f"результат={last_mcp.get('status')} (не подтверждает доставку ответа)"
                 if last_mcp else "нет записей"
             ),
-            f"Build ID: {build.build_id}",
-        )))
+            build=f"Build ID: {build.build_id}",
+        )
+        label.configure(text=summary)
+        check_button = getattr(self, "_mcp_check_button", None)
+        if check_button is not None and check_button.winfo_exists():
+            check_button.configure(state="normal" if self.mcp_guard.blocked else "disabled")
         access_label = getattr(self, "_overview_access_label", None)
         if access_label is not None and access_label.winfo_exists():
             access_label.configure(text=self._access_summary())
@@ -1552,13 +1935,16 @@ class DesktopApplication:
             )
             result = {
                 **saved,
+                "browser_runtime": summary.get("browser_runtime"),
                 "stop_reason": summary.get("stop_reason"),
                 "capture_stopped": summary.get("capture_stopped", False),
                 "authorization_diagnostics": summary.get("authorization_diagnostics", []),
             }
             if summary.get("stop_reason") == "invalid_credentials":
                 result["last_error_code"] = "invalid_credentials"
-            failed = not saved or bool(summary.get("capture_stopped"))
+            failed = not saved or saved.get("status") == "failed" or bool(
+                summary.get("capture_stopped")
+            )
         except Exception:
             failed = True
             result = {
@@ -1610,11 +1996,12 @@ class DesktopApplication:
                         ),
                     )
                 elif failed and _requires_manual_auth(result):
-                    self.access.mark_auth_required(expected_grant_id=expected_grant_id)
+                    # Bank expiry leaves the independent local grant unchanged.
                     self.scheduler.require_auth()
                 elif _confirmed_operations_sync(result):
                     # Bank authorization does not renew or recreate local consent.
                     self.scheduler.clear_auth_required()
+                    self.scheduler.clear_blocked()
             finally:
                 self._sync_result = result
                 self._sync_completed.set()
@@ -1758,6 +2145,9 @@ class DesktopApplication:
             f"Отклонения операций: {counts('operation_rejection_counts')}",
             f"Длительность: {latest.get('sync_duration_seconds', 0)} сек.",
         ]
+        browser_diagnostic = safe_browser_diagnostic(runtime.get("last_sync_browser_diagnostic"))
+        if navigation_error := browser_diagnostic.get("navigation_error"):
+            lines.append(f"Навигация Firefox: {navigation_error}")
         if error:
             lines.append(f"Код ошибки: {code or 'неизвестен'}; этап: {stage or 'неизвестен'}")
             lines.append(f"Причина: {error}")
@@ -1783,7 +2173,9 @@ class DesktopApplication:
             if event.widget is window:
                 self._settings_window = None
                 self._telegram_status_label = None
+                self._telegram_delivery_label = None
                 self._telegram_pairing_label = None
+                self._mcp_settings_status = None
 
         window.bind("<Destroy>", settings_destroyed)
         window.title("Easy Finance — Настройки")
@@ -1804,6 +2196,20 @@ class DesktopApplication:
         notebook.add(connection_tab, text="Подключение")
         notebook.add(advanced_tab, text="Дополнительно")
         notebook.add(telegram_tab, text="Telegram")
+        telegram_canvas = Canvas(telegram_tab, width=520, height=440, highlightthickness=0)
+        telegram_scroll = ttk.Scrollbar(
+            telegram_tab, orient="vertical", command=telegram_canvas.yview
+        )
+        telegram_canvas.configure(yscrollcommand=telegram_scroll.set)
+        telegram_scroll.pack(side="right", fill="y")
+        telegram_canvas.pack(side="left", fill="both", expand=True)
+        telegram_content = ttk.Frame(telegram_canvas)
+        telegram_canvas.create_window((0, 0), window=telegram_content, anchor="nw")
+        telegram_content.bind(
+            "<Configure>",
+            lambda _event: telegram_canvas.configure(scrollregion=telegram_canvas.bbox("all")),
+        )
+        telegram_tab = telegram_content
 
         telegram_enabled = BooleanVar(value=self.settings.telegram_enabled())
         telegram_secret = StringVar()
@@ -1820,6 +2226,68 @@ class DesktopApplication:
         ).pack(anchor="w", padx=8, pady=(0, 8))
         self._telegram_status_label = ttk.Label(telegram_tab, text="Статус: проверяется")
         self._telegram_status_label.pack(anchor="w", padx=8, pady=4)
+        ttk.Label(telegram_tab, text="Уведомления владельцу").pack(anchor="w", padx=8, pady=(8, 2))
+        notification_labels = {
+            NotificationKind.BANK_AUTH: "Повторный вход в Т-Банк",
+            NotificationKind.SYNC_SUCCESS: "Успешная синхронизация",
+            NotificationKind.BALANCE: "Уведомлять о балансе",
+            NotificationKind.SYNC_FAILED: "Частичная синхронизация или ошибка",
+            NotificationKind.ACCESS_CLOSED: "Закрытие локального допуска",
+            NotificationKind.PURCHASE: "Покупки и списания",
+            NotificationKind.INCOMING: "Поступления",
+            NotificationKind.TRANSFER: "Переводы и накопления",
+            NotificationKind.REFUND: "Возвраты",
+            NotificationKind.TECHNICAL: "Технические операции",
+            NotificationKind.MCP: "Проблемы MCP",
+            NotificationKind.TELEGRAM: "Проблемы Telegram",
+        }
+        for kind, label in notification_labels.items():
+            enabled = BooleanVar(value=self.settings.telegram_notification_enabled(kind))
+
+            def save_notification(
+                selected: NotificationKind = kind, variable: BooleanVar = enabled,
+            ) -> None:
+                try:
+                    self.settings.set_telegram_notification_enabled(selected, variable.get())
+                except OSError:
+                    variable.set(self.settings.telegram_notification_enabled(selected))
+                    messagebox.showerror(
+                        "Telegram", "Не удалось сохранить настройку.", parent=window,
+                    )
+
+            ttk.Checkbutton(
+                telegram_tab, text=label, variable=enabled, command=save_notification,
+            ).pack(anchor="w", padx=8)
+        threshold, quiet_start, quiet_end, timezone = self.settings.telegram_preferences()
+        preference_vars = [StringVar(value=v) for v in
+                           (threshold, quiet_start, quiet_end, timezone)]
+        for label, variable in zip(
+            ("Порог суммы в валюте операции", "Тихие часы с (ЧЧ:ММ)",
+             "Тихие часы до (ЧЧ:ММ)", "Часовой пояс IANA"), preference_vars, strict=True,
+        ):
+            row = ttk.Frame(telegram_tab)
+            row.pack(anchor="w", padx=8, pady=2)
+            ttk.Label(row, text=label, width=30).pack(side="left")
+            ttk.Entry(row, textvariable=variable, width=20).pack(side="left")
+
+        def save_telegram_preferences() -> None:
+            try:
+                self.settings.set_telegram_preferences(*(v.get().strip() for v in preference_vars))
+            except (OSError, ValueError):
+                messagebox.showerror(
+                    "Telegram", "Проверьте порог, часы и часовой пояс.", parent=window
+                )
+
+        ttk.Button(telegram_tab, text="Сохранить параметры",
+                   command=save_telegram_preferences).pack(anchor="w", padx=8)
+        ttk.Button(telegram_tab, text="Тестовое уведомление",
+                   command=lambda: self.telegram.scan_financial_notifications(test=True)
+                   or messagebox.showinfo("Telegram", "Telegram не готов или доставка занята.",
+                                          parent=window)).pack(anchor="w", padx=8)
+        self._telegram_delivery_label = ttk.Label(
+            telegram_tab, text="Последняя доставка: нет данных"
+        )
+        self._telegram_delivery_label.pack(anchor="w", padx=8)
         ttk.Label(telegram_tab, text=f"Bot API Token: {telegram_token_state}").pack(
             anchor="w", padx=8, pady=(8, 2)
         )
@@ -1862,6 +2330,32 @@ class DesktopApplication:
             telegram_pairing_buttons, text="Отвязать владельца",
             command=lambda: unbind_telegram_owner(),
         ).pack(side="left", padx=6)
+
+        def rebind_priority_account(key: str, name: str) -> None:
+            if not messagebox.askyesno(
+                "Привязка счёта", f"Выбрать заново счёт {name} по точному совпадению?",
+                parent=window,
+            ):
+                return
+            try:
+                bound = self.telegram.rebind_priority_account(key)
+            except (OSError, sqlite3.Error):
+                bound = False
+            if bound:
+                messagebox.showinfo("Telegram", f"Привязка {name} сохранена.", parent=window)
+            else:
+                messagebox.showwarning(
+                    "Telegram", "Единственное точное совпадение не найдено.", parent=window,
+                )
+
+        priority_buttons = ttk.Frame(telegram_tab)
+        priority_buttons.pack(anchor="w", padx=8, pady=4)
+        for target in PRIORITY_ACCOUNTS:
+            key, name = target.key, target.name
+            ttk.Button(
+                priority_buttons, text=f"Выбрать заново · {name}",
+                command=partial(rebind_priority_account, key, name),
+            ).pack(side="left", padx=3)
 
         def toggle_telegram() -> None:
             enabled = bool(telegram_enabled.get())
@@ -1996,6 +2490,7 @@ class DesktopApplication:
                 )
             self._refresh_telegram_status()
         allow_requests = BooleanVar(value=self.settings.allow_mcp_refresh_requests())
+        suspend_mcp = BooleanVar(value=self.settings.suspend_mcp_on_region_rejection())
         ttl_seconds = StringVar(value=str(self.settings.ttl_seconds()))
         mode_labels = {
             SyncMode.SCHEDULED: "По расписанию",
@@ -2022,6 +2517,7 @@ class DesktopApplication:
             value=access_duration_labels[self.settings.access_duration()]
         )
         custom_access_hours = StringVar(value=str(self.settings.custom_access_hours()))
+        access_control = BooleanVar(value=self.settings.access_control_enabled())
         autostart = BooleanVar(value=is_autostart_enabled())
         ttk.Checkbutton(
             sync_tab,
@@ -2047,26 +2543,53 @@ class DesktopApplication:
             text="Запускать Easy Finance при входе в Windows (для этой учётной записи)",
             variable=autostart,
         ).pack(padx=14, pady=4, anchor="w")
+        def update_access_controls() -> None:
+            def set_state(widget: Any) -> None:
+                if isinstance(widget, (ttk.Button, ttk.Entry, ttk.Combobox, ttk.Checkbutton)):
+                    widget.state(["!disabled"] if access_control.get() else ["disabled"])
+                for child in widget.winfo_children():
+                    set_state(child)
+
+            set_state(access_options)
+
+        def toggle_access_control() -> None:
+            try:
+                self.coordinator.set_access_control_enabled(access_control.get())
+            except (OSError, CoordinatorBusy, CoordinatorStateUnavailable):
+                access_control.set(self.settings.access_control_enabled())
+                messagebox.showerror(
+                    "Локальный доступ", "Не удалось сохранить режим.", parent=window
+                )
+            update_access_controls()
+            if self._settings_access_label is not None:
+                self._settings_access_label.configure(text=self._access_summary())
+
+        ttk.Checkbutton(
+            access_tab, text="Включить управление доступом", variable=access_control,
+            command=toggle_access_control,
+        ).pack(padx=14, pady=4, anchor="w")
         self._settings_access_label = ttk.Label(
             access_tab, text=self._access_summary(), wraplength=460
         )
         self._settings_access_label.pack(padx=14, pady=4, anchor="w")
-        ttk.Label(access_tab, text="Срок нового допуска").pack(padx=14, anchor="w")
+        access_options = ttk.Frame(access_tab)
+        access_options.pack(fill="x")
+        ttk.Label(access_options, text="Срок нового допуска").pack(padx=14, anchor="w")
         ttk.Combobox(
-            access_tab, textvariable=access_duration,
+            access_options, textvariable=access_duration,
             values=list(access_label_to_key), state="readonly", width=38,
         ).pack(padx=14, pady=4, anchor="w")
-        ttk.Label(access_tab, text="Пользовательский срок, часов (1–168)").pack(
+        ttk.Label(access_options, text="Пользовательский срок, часов (1–168)").pack(
             padx=14, anchor="w"
         )
-        ttk.Entry(access_tab, textvariable=custom_access_hours, width=8).pack(
+        ttk.Entry(access_options, textvariable=custom_access_hours, width=8).pack(
             padx=14, pady=4, anchor="w"
         )
         ttk.Checkbutton(
-            access_tab, text="Уведомлять за 60 минут и при истечении допуска",
+            access_options, text="Уведомлять за 60 минут и при истечении допуска",
             variable=access_notifications,
         ).pack(padx=14, pady=4, anchor="w")
-        access_buttons = ttk.Frame(access_tab)
+        access_buttons = ttk.Frame(access_options)
         access_buttons.pack(padx=14, pady=4, anchor="w")
         ttk.Button(access_buttons, text="Разрешить доступ",
                    command=lambda: grant_selected_access()).pack(side="left")
@@ -2079,13 +2602,14 @@ class DesktopApplication:
         ttk.Button(access_buttons, text="Отозвать допуск",
                    command=self._revoke_access).pack(side="left", padx=6)
         ttk.Label(
-            access_tab,
+            access_options,
             text="Смена выбранного срока влияет только на следующие явные действия и не "
                  "продлевает активный допуск. Бессрочный режим действует лишь до выхода "
                  "из приложения и требует отдельного подтверждения. Он не заменяет "
                  "банковский вход, OTP, CAPTCHA, PIN или другие проверки.",
             wraplength=420,
         ).pack(padx=14, pady=8, anchor="w")
+        update_access_controls()
         ttk.Label(sync_tab, text="Срок актуальности данных, секунд (30–86400)").pack(
             padx=14, anchor="w"
         )
@@ -2095,6 +2619,17 @@ class DesktopApplication:
             padx=14, anchor="w"
         )
         ttk.Entry(connection_tab, textvariable=secret, show="*", width=48).pack(padx=14, pady=5)
+        ttk.Checkbutton(
+            connection_tab, text="Приостанавливать MCP при региональном отказе",
+            variable=suspend_mcp,
+        ).pack(padx=14, pady=5, anchor="w")
+        self._mcp_settings_status = ttk.Label(
+            connection_tab, text=self._mcp_guard_message(), wraplength=420,
+        )
+        self._mcp_settings_status.pack(padx=14, pady=5, anchor="w")
+        ttk.Button(
+            connection_tab, text="Проверить подключение", command=self._check_mcp_connection,
+        ).pack(padx=14, pady=5, anchor="w")
         local_test_secret = StringVar()
         local_test_saved = self.credentials.has(CredentialPurpose.LOCAL_TEST)
         ttk.Label(
@@ -2179,6 +2714,7 @@ class DesktopApplication:
 
         def save() -> None:
             replacement = secret.get()
+            was_region_blocked = self.mcp_guard.blocked
             try:
                 duration_key, custom_hours, _duration_seconds, _indefinite = (
                     selected_access_settings()
@@ -2194,6 +2730,7 @@ class DesktopApplication:
                     access_duration=duration_key,
                     custom_access_hours=custom_hours,
                     access_expiry_notifications_enabled=access_notifications.get(),
+                    suspend_mcp_on_region_rejection=suspend_mcp.get(),
                 )
             except (KeyError, ValueError):
                 messagebox.showerror(
@@ -2223,10 +2760,11 @@ class DesktopApplication:
                     "Настройки", "Не удалось сохранить настройки или ключ.", parent=window
                 )
                 return
+            if was_region_blocked and not suspend_mcp.get():
+                threading.Thread(target=self.mcp_guard.resume_when_disabled, daemon=True).start()
             if replacement:
                 externally_started = self.tunnel.process is None
-                self.tunnel.stop()
-                self.tunnel.start()
+                self.mcp_guard.restart()
                 if externally_started:
                     self._notify(
                         "Ключ заменён в Диспетчере учётных данных. Перезапустите внешний "
@@ -2247,7 +2785,7 @@ class DesktopApplication:
                 )
                 self.credentials.delete()
                 secret.set("")
-                self.tunnel.stop()
+                self.mcp_guard.stop()
                 window.destroy()
                 if externally_started:
                     self._notify(
@@ -2330,13 +2868,18 @@ class DesktopApplication:
             messagebox.showerror("Настройки", "Не удалось удалить запись.", parent=parent)
 
     def _notify(self, message: str, *, force: bool = False) -> None:
+        self._try_notify(message, force=force)
+
+    def _try_notify(self, message: str, *, force: bool = False) -> bool:
         if not force and not self.settings.notifications_enabled():
-            return
+            return False
         if self.icon is not None:
             try:
                 self.icon.notify(message, "Easy Finance")
+                return True
             except Exception:
                 self.icon.title = message[:80]
+        return False
 
     def close(self, *, reason: str = "user_requested") -> None:
         if self._closed:
@@ -2365,6 +2908,7 @@ class DesktopApplication:
         if self._closed:
             return
         self._closed = True
+        self.mcp_guard.closing.set()
         if self._access_tick_id is not None:
             try:
                 self.root.after_cancel(self._access_tick_id)
@@ -2385,8 +2929,9 @@ class DesktopApplication:
             reason=reason,
         )
         self.scheduler.close()
-        self.access.revoke(AccessState.REVOKED)
-        self.tunnel.stop()
+        if self.settings.access_control_enabled():
+            self.access.revoke(AccessState.REVOKED)
+        self.mcp_guard.close()
         if self.icon is not None:
             self.icon.stop()
         self.root.quit()

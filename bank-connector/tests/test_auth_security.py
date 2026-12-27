@@ -34,6 +34,11 @@ def test_existing_profile_is_unknown_until_supported_check_exists(tmp_path, monk
 
 
 def test_existing_unowned_profile_cannot_be_opened_or_deleted(tmp_path, monkeypatch) -> None:
+    from contextlib import nullcontext
+
+    import playwright.sync_api
+
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", lambda: nullcontext(None))
     monkeypatch.setenv("EASY_FINANCE_DATA_DIR", str(tmp_path))
     profile = browser_profile_dir()
     profile.mkdir(parents=True)
@@ -108,7 +113,7 @@ def test_orphaned_owner_record_is_unknown_and_not_deleted(tmp_path, monkeypatch)
         ("https://example.com/collect", False),
         ("http://www.tbank.ru/", False),
         ("https://www.tbank.ru:4443/", False),
-        ("https://user:pass@www.tbank.ru/", False),
+        ("https://synthetic-user:synthetic-password@www.tbank.ru/", False),
     ],
 )
 def test_manual_browser_network_allowlist(url: str, allowed: bool) -> None:
@@ -141,7 +146,7 @@ def test_external_browser_request_is_aborted() -> None:
 
 def test_blocked_request_diagnostic_excludes_url_details() -> None:
     class Request:
-        url = "https://www.google.com/script.js?token=synthetic-secret"
+        url = "https://www.example.invalid/script.js?token=synthetic-secret"
         method = "GET"
         resource_type = "script"
 
@@ -161,7 +166,7 @@ def test_blocked_request_diagnostic_excludes_url_details() -> None:
 
     assert diagnostics == {
         BlockedRequestInfo(
-            domain="www.google.com",
+            domain="www.example.invalid",
             resource_type="script",
             reason="domain_not_allowlisted",
         )

@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
+from easy_finance.auth.browser_diagnostics import safe_browser_diagnostic
 from easy_finance.build_info import get_build_info
 from easy_finance.models import Direction
 from easy_finance.services.tbank_capture import TBankCapture, _safe_operation_description
@@ -199,6 +200,8 @@ def persist_capture(
             "available_currency": row.balance.currency if row.balance else None,
             "money_amount": _money(row.money_amount),
             "money_currency": row.money_amount_currency,
+            "own_funds": _money(row.own_funds),
+            "own_funds_currency": row.own_funds_currency,
             "as_of": account_as_of,
         })
         credits.append({
@@ -227,6 +230,7 @@ def persist_capture(
         })
 
     operations: list[dict[str, Any]] = []
+    fallback_counts: dict[str, int] = {}
     for operation in capture.captured_operations:
         transaction = operation.transaction
         local_tx_account_id = local_accounts.get(transaction.account_id)
@@ -246,6 +250,15 @@ def persist_capture(
                 operation.description or "",
             )
         )
+        uncertain = not raw_operation_id and not operation.row_identifier
+        if uncertain:
+            # Preserve multiplicity within one response. Reimporting the same
+            # response produces the same keys; identity remains unconfirmed.
+            group = _local_id("fallback_group", local_tx_account_id, identity)
+            ordinal = fallback_counts.get(group, 0)
+            fallback_counts[group] = ordinal + 1
+            if ordinal:
+                identity = _local_id("fallback_occurrence", group, str(ordinal))
         stable_tx_id = _local_id("txn", local_tx_account_id, identity)
         direction = transaction.direction.value
         if operation.operation_type:
@@ -277,6 +290,7 @@ def persist_capture(
             "cashback_amount": _money(operation.cashback_amount),
             "operation_type": operation.operation_type,
             "identity_fingerprint": fingerprint,
+            "identity_uncertain": int(uncertain),
         })
 
     operation_status = capture.operations_status.status
@@ -331,35 +345,48 @@ def persist_capture(
             run=run, accounts=accounts, transactions=operations, balances=balances, credits=credits,
         )
     except Exception:
+        run_status = "failed"
+        conflicts = 0
+        error_code, error_stage, error_message = (
+            "sqlite_commit_failed", "sqlite_commit", "Не удалось сохранить данные в SQLite."
+        )
         capture.sync_lifecycle.persistence_state = "failed"
         capture.sync_lifecycle.persistence_at = datetime.now(UTC)
         capture.record_stage_event(
             "SQLITE_COMMIT_COMPLETED", result="failed", reason="sqlite_commit_failed"
         )
         _record_acquisition(repository, capture, run_id, component, "failed")
-        raise
-    if conflicts:
-        run_status = "partial"
+    else:
+        if conflicts:
+            run_status = "partial"
+        capture.sync_lifecycle.persistence_state = "saved"
+        capture.sync_lifecycle.persistence_at = datetime.now(UTC)
+        capture.record_stage_event("SQLITE_COMMIT_COMPLETED")
+        _record_acquisition(repository, capture, run_id, component, "saved", conflicts)
     transaction_ms = (time.perf_counter() - transaction_started) * 1000
-    capture.sync_lifecycle.persistence_state = "saved"
-    capture.sync_lifecycle.persistence_at = datetime.now(UTC)
-    capture.record_stage_event("SQLITE_COMMIT_COMPLETED")
-    _record_acquisition(repository, capture, run_id, component, "saved", conflicts)
     build = get_build_info()
     return {
-        "status": run_status, "accounts": len(accounts),
+        "status": run_status, "bank_sync_id": run_id, "accounts": len(accounts),
+        "accounts_received_this_sync": capture.account_payload_rows,
+        "accounts_complete": account_complete, "operations_complete": history_complete,
+        "history_has_more": capture.history_has_more,
         "operations": len(operations), "identity_conflicts": conflicts,
         "operations_received_this_sync": capture.operation_payload_rows or (
             len(capture.captured_operations) + capture.operation_invalid_rows
         ),
-        "operations_in_database": repository.count_transactions(),
+        "operations_in_database": (
+            repository.count_transactions() if capture.sync_lifecycle.persistence_state == "saved"
+            else None
+        ),
         "accounts_response_received": capture.accounts_data_received_at is not None,
         "operations_response_received": capture.operations_data_received_at is not None,
         "last_error_code": error_code or "",
         "last_error_stage": error_stage or "",
         "last_error_message": error_message or "",
         "account_rejection_counts": _safe_rejection_counts(capture.account_rejection_counts),
+        "priority_currency_candidates": dict(capture.priority_currency_candidates),
         "operation_rejection_counts": _safe_rejection_counts(capture.operation_rejection_counts),
+        "browser_diagnostic": safe_browser_diagnostic(capture.browser_diagnostic),
         "sync_lifecycle": capture.sync_lifecycle.as_dict(),
         "stage_events": list(capture.stage_events),
         "runtime_build": {

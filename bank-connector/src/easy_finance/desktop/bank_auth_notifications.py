@@ -32,7 +32,7 @@ def bank_auth_episode_id(value: object) -> str | None:
 
 
 def update_bank_auth_episode(
-    state: dict[str, object], result: dict[str, object] | None, *, failed: bool,
+    state: dict[str, object], result: dict[str, object] | None, *, failed: bool = False,
 ) -> None:
     """Update under the coordinator lock after a run finishes."""
     if not result:
