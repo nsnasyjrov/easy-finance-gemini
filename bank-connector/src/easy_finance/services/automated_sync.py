@@ -646,6 +646,7 @@ def run_automated_sync_flow(
     poll_interval_ms: int = 200,
     authorization_policy: AuthorizationPolicy = AuthorizationPolicy.BOUNDED_INTERACTIVE_WAIT,
     authorization_source: AuthorizationSource = AuthorizationSource.CLI,
+    on_credential_entry_start: Callable[[], None] | None = None,
 ) -> None:
     """Wait for a person to authenticate, then visit read-only UI sections once."""
     diagnostic_started = perf_counter()
@@ -815,6 +816,11 @@ def run_automated_sync_flow(
             return False
 
         pin_attempted = True
+        if on_credential_entry_start is not None:
+            try:
+                on_credential_entry_start()
+            except Exception:
+                pass
         on_stage("T-ID quick-login form detected; checking local Credential Manager entry.")
         record_auth_diagnostic("provider_selected", provider="t_id_credential_manager")
         capture.browser_diagnostic = {"stage": "credential_authentication"}

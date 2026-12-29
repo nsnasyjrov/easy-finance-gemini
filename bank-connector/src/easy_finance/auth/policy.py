@@ -20,8 +20,11 @@ class AuthorizationSource(StrEnum):
 def uses_background_browser(
     policy: AuthorizationPolicy, source: AuthorizationSource
 ) -> bool:
-    """Only non-interactive, locally authorized quick-access runs are headless."""
-    return policy is AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS and source in {
+    """Non-interactive scheduled/MCP runs stay headless for quick access and session checks."""
+    return policy in {
+        AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+        AuthorizationPolicy.EXISTING_SESSION_ONLY,
+    } and source in {
         AuthorizationSource.SCHEDULED,
         AuthorizationSource.MCP,
     }

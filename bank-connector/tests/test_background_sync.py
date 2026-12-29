@@ -17,7 +17,10 @@ from easy_finance.desktop.sync_scheduler import AutonomousSyncScheduler, SyncMod
 @pytest.mark.parametrize("source", list(AuthorizationSource))
 def test_background_only_for_noninteractive_quick_access(policy, source) -> None:
     assert uses_background_browser(policy, source) is (
-        policy is AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS
+        policy in {
+            AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+            AuthorizationPolicy.EXISTING_SESSION_ONLY,
+        }
         and source in {AuthorizationSource.SCHEDULED, AuthorizationSource.MCP}
     )
 

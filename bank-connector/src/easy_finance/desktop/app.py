@@ -509,6 +509,8 @@ class DesktopApplication:
                 else 0
             ),
         )
+        if self.scheduler.browser_close_blocked or bool(persisted.get("browser_close_blocked")):
+            self._try_clear_browser_close_barrier()
         initial_snap = self.scheduler.snapshot()
         self._scheduler_state_changed(
             SchedulerStatus(
@@ -1187,12 +1189,35 @@ class DesktopApplication:
         draw.text((13, 19), "EF", fill="white", stroke_width=1)
         return image
 
+    def _try_clear_browser_close_barrier(
+        self, *, profile_active: Callable[[], bool] | None = None
+    ) -> bool:
+        """Verify Firefox profile shutdown and clear coordinator + scheduler barriers together."""
+        try:
+            cleared = self.coordinator.verify_and_clear_browser_close_barrier(
+                profile_active=profile_active
+            )
+        except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+            return False
+        scheduler = getattr(self, "scheduler", None)
+        if not cleared:
+            if scheduler is not None and not scheduler.browser_close_blocked:
+                scheduler.mark_browser_close_failed()
+            return False
+        if scheduler is not None and scheduler.browser_close_blocked:
+            scheduler.confirm_browser_closed(verifier=lambda: False)
+        return True
+
     def _manual_refresh(self) -> None:
         try:
             state = self.coordinator.status(last_sync_at=None)
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             state = {}
-        if bool(state.get("browser_close_blocked")):
+        scheduler = getattr(self, "scheduler", None)
+        if (
+            bool(state.get("browser_close_blocked"))
+            or (scheduler is not None and scheduler.browser_close_blocked)
+        ) and not self._try_clear_browser_close_barrier():
             self._notify(
                 "Запуск заблокирован: не подтверждено закрытие предыдущего экземпляра Firefox."
             )
@@ -1203,6 +1228,17 @@ class DesktopApplication:
         self._launch_sync_thread()
 
     def _request_telegram_sync(self) -> bool:
+        try:
+            state = self.coordinator.status(last_sync_at=None)
+        except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+            state = {}
+        scheduler = getattr(self, "scheduler", None)
+        if (
+            bool(state.get("browser_close_blocked"))
+            or (scheduler is not None and scheduler.browser_close_blocked)
+        ) and not self._try_clear_browser_close_barrier():
+            self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
+            return False
         accepted = self.scheduler.request_sync(clear_blocked=True)
         self.telegram_status_provider.update_scheduler(self.scheduler.snapshot())
         return accepted
@@ -1224,7 +1260,12 @@ class DesktopApplication:
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             return "RETRY_LATER"
         if bool(state.get("browser_close_blocked")):
-            return "BROWSER_CLOSE_FAILED"
+            if not self._try_clear_browser_close_barrier():
+                return "BROWSER_CLOSE_FAILED"
+            try:
+                state = self.coordinator.status(last_sync_at=None)
+            except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+                return "RETRY_LATER"
         if state.get("pending_mcp_request"):
             try:
                 self.coordinator.activity_record(
@@ -1354,6 +1395,12 @@ class DesktopApplication:
                 elif should_notify_sync_result(self._sync_result):
                     self._notify(self._completion_message(self._sync_result))
             state = self.coordinator.status(last_sync_at=None)
+            scheduler = getattr(self, "scheduler", None)
+            if (
+                bool(state.get("browser_close_blocked"))
+                or (scheduler is not None and scheduler.browser_close_blocked)
+            ) and self._try_clear_browser_close_barrier():
+                state = self.coordinator.status(last_sync_at=None)
             request_id = state.get("request_id")
             if state.get("pending_mcp_request") and request_id != self._last_request_id:
                 automatic_mode = self.settings.sync_mode() in {
@@ -1967,6 +2014,9 @@ class DesktopApplication:
                 automated=True,
                 authorization_policy=authorization_policy,
                 authorization_source=authorization_source,
+                on_credential_entry_start=getattr(
+                    self.coordinator, "mark_credential_entry_started", None
+                ),
             )
             result = {
                 **saved,

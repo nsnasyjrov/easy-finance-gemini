@@ -601,3 +601,268 @@ def test_18_integration_telegram_displays_degraded_failures_reason_and_next_retr
     assert "Последовательных ошибок: 4" in status_text
     assert "Playwright" in status_text
     assert "Следующий повтор:" in status_text
+
+
+def test_19_r2_desktop_lifecycle_clears_barrier_coherently(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.desktop.app import DesktopApplication
+    from easy_finance.desktop.settings import DesktopSettings
+    from easy_finance.desktop.telegram.desktop_adapter import CachedOperationalStatusProvider
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    assert coordinator.begin_scheduled_refresh() is True
+    coordinator.finish_manual_refresh(
+        _failed_capture(
+            stop_reason="browser_error",
+            error_code="browser_playwright_error",
+            browser_session_state="close_failed",
+        ),
+        failed=True,
+    )
+
+    profile_busy = [True]
+    monkeypatch.setattr(
+        "easy_finance.desktop.sync_coordinator.is_app_firefox_profile_active",
+        lambda: profile_busy[0],
+    )
+
+    notices: list[str] = []
+    launched = [0]
+    app = DesktopApplication.__new__(DesktopApplication)
+    app.coordinator = coordinator
+    app.settings = DesktopSettings(tmp_path / "desktop-settings.json")
+    app.telegram_status_provider = CachedOperationalStatusProvider()
+    app._closed = True
+    app._last_scheduler_event = None
+    app._last_request_id = None
+    app._sync_completed = threading.Event()
+    app._sync_result = None
+    app.root = SimpleNamespace(after=lambda *_args: None)
+    app.scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: True,
+        access_allowed=lambda: True,
+        mode=SyncMode.HYBRID,
+        interval_seconds=1800,
+        on_state=app._scheduler_state_changed,
+    )
+    app.scheduler.mark_browser_close_failed()
+    app._notify = lambda message, **_kw: notices.append(message)  # type: ignore[method-assign]
+    app._launch_sync_thread = lambda **_kw: launched.__setitem__(0, launched[0] + 1)  # type: ignore[method-assign]
+
+    # While Firefox profile is still active, real Desktop entry points keep barrier active.
+    app._manual_refresh()
+    assert launched[0] == 0
+    assert any("не подтверждено закрытие" in m for m in notices)
+    assert app._request_telegram_sync() is False
+    assert app.scheduler.browser_close_blocked is True
+    assert coordinator.status(last_sync_at=None)["browser_close_blocked"] is True
+
+    # Once Firefox profile shutdown is confirmed, Desktop lifecycle clears both barriers together.
+    profile_busy[0] = False
+    app._closed = False
+    app._poll_mcp_request()
+    assert coordinator.status(last_sync_at=None)["browser_close_blocked"] is False
+    assert app.scheduler.browser_close_blocked is False
+    assert app.scheduler.state == "idle"
+    assert app.telegram_status_provider.snapshot().scheduler_state == "idle"
+
+    # Subsequent manual refresh succeeds through Desktop Tray.
+    app._manual_refresh()
+    assert launched[0] == 1
+
+
+def test_20_r2_cli_browser_session_respects_shared_barrier(tmp_path: Path) -> None:
+    from easy_finance.desktop.settings import DesktopSettings
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    assert coordinator.begin_cli_browser_session() is True
+    coordinator.finish_manual_refresh(
+        _failed_capture(
+            stop_reason="browser_error",
+            error_code="browser_playwright_error",
+            browser_session_state="close_failed",
+        ),
+        failed=True,
+    )
+
+    assert coordinator.begin_cli_browser_session() is False
+    assert coordinator.status(last_sync_at=None)["in_progress"] is False
+
+    assert coordinator.verify_and_clear_browser_close_barrier(
+        profile_active=lambda: False
+    ) is True
+    assert coordinator.begin_cli_browser_session() is True
+
+
+def test_21_r2_profile_active_check_is_fail_closed(tmp_path: Path, monkeypatch) -> None:
+    import psutil
+
+    from easy_finance.auth.browser import is_app_firefox_profile_active
+
+    profile = tmp_path / "tbank-firefox-profile"
+    profile.mkdir()
+
+    # 1. Process enumeration failure must fail closed (True).
+    monkeypatch.setattr(
+        psutil, "process_iter", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    assert is_app_firefox_profile_active(profile) is True
+
+    # 2. AccessDenied on Firefox cmdline must fail closed (True).
+    class _DeniedFirefox:
+        def name(self) -> str:
+            return "firefox.exe"
+
+        def cmdline(self) -> list[str]:
+            raise psutil.AccessDenied(pid=999)
+
+    monkeypatch.setattr(psutil, "process_iter", lambda *_a, **_kw: [_DeniedFirefox()])
+    assert is_app_firefox_profile_active(profile) is True
+
+    # 3. Empty cmdline on Firefox must fail closed (True).
+    class _EmptyCmdFirefox:
+        def name(self) -> str:
+            return "firefox.exe"
+
+        def cmdline(self) -> list[str]:
+            return []
+
+    monkeypatch.setattr(psutil, "process_iter", lambda *_a, **_kw: [_EmptyCmdFirefox()])
+    assert is_app_firefox_profile_active(profile) is True
+
+    # 4. Unrelated Firefox with a different profile + clean profile -> False.
+    class _OtherFirefox:
+        def name(self) -> str:
+            return "firefox.exe"
+
+        def cmdline(self) -> list[str]:
+            return ["firefox.exe", "-profile", str(tmp_path / "other-profile")]
+
+    monkeypatch.setattr(psutil, "process_iter", lambda *_a, **_kw: [_OtherFirefox()])
+    assert is_app_firefox_profile_active(profile) is False
+
+    # 5. Firefox holding our profile -> True.
+    class _OwnFirefox:
+        def name(self) -> str:
+            return "firefox.exe"
+
+        def cmdline(self) -> list[str]:
+            return ["firefox.exe", "-profile", str(profile)]
+
+    monkeypatch.setattr(psutil, "process_iter", lambda *_a, **_kw: [_OwnFirefox()])
+    assert is_app_firefox_profile_active(profile) is True
+
+
+def test_22_r2_credential_reentry_blocked_on_technical_error_and_abandoned_run(
+    tmp_path: Path,
+) -> None:
+    from easy_finance.desktop.settings import DesktopSettings
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+
+    # (a) Technical error after credential entry started blocks reentry.
+    coord_a = LocalSyncCoordinator(tmp_path / "state-a.json", cooldown_seconds=1)
+    assert coord_a.begin_scheduled_refresh() is True
+    coord_a.mark_credential_entry_started()
+    tech_error = _failed_capture(
+        stop_reason="browser_error",
+        error_code="browser_playwright_error",
+        error_stage="automated_auth_and_navigation",
+    )
+    tech_error["authorization_diagnostics"] = [
+        {"event": "provider_selected", "provider": "t_id_credential_manager"},
+    ]
+    assert classify_sync_result(tech_error, failed=True).credential_entry_unconfirmed is True
+    coord_a.finish_manual_refresh(tech_error, failed=True)
+    state_a = coord_a.status(last_sync_at=None)
+    assert state_a["credential_reentry_blocked"] is True
+    assert state_a["credential_entry_in_progress"] is False
+
+    # (b) Abandoned run after credential entry started (owner process exited) blocks reentry.
+    coord_b = LocalSyncCoordinator(tmp_path / "state-b.json", cooldown_seconds=1)
+    assert coord_b.begin_scheduled_refresh() is True
+    coord_b.mark_credential_entry_started()
+    # Simulate dead owner PID in state file.
+    import json
+
+    raw = json.loads((tmp_path / "state-b.json").read_text(encoding="utf-8"))
+    raw["owner_pid"] = 999_999_999
+    (tmp_path / "state-b.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    state_b = coord_b.status(last_sync_at=None)
+    assert state_b["sync_state"] == "abandoned_after_process_exit"
+    assert state_b["credential_reentry_blocked"] is True
+    assert state_b["credential_entry_in_progress"] is False
+
+
+def test_23_r2_existing_session_only_stays_headless_without_credential_reentry(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.auth.policy import (
+        AuthorizationPolicy,
+        AuthorizationSource,
+        uses_background_browser,
+    )
+    from easy_finance.services.automated_sync import (
+        AuthorizationState,
+        run_automated_sync_flow,
+    )
+    from easy_finance.services.tbank_capture import TBankCapture
+
+    assert uses_background_browser(
+        AuthorizationPolicy.EXISTING_SESSION_ONLY, AuthorizationSource.SCHEDULED
+    ) is True
+    assert uses_background_browser(
+        AuthorizationPolicy.EXISTING_SESSION_ONLY, AuthorizationSource.MCP
+    ) is True
+    assert uses_background_browser(
+        AuthorizationPolicy.EXISTING_SESSION_ONLY, AuthorizationSource.TRAY
+    ) is False
+    assert uses_background_browser(
+        AuthorizationPolicy.EXISTING_SESSION_ONLY, AuthorizationSource.CLI
+    ) is False
+
+    # Verify EXISTING_SESSION_ONLY never invokes T-ID credential entry.
+    cred_calls = [0]
+
+    class _SpyProvider:
+        failure_code = None
+
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def authenticate(self, _page: object) -> object:
+            cred_calls[0] += 1
+            raise AssertionError("Credential provider must not be called in EXISTING_SESSION_ONLY")
+
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.CredentialManagerTIdProvider",
+        _SpyProvider,
+    )
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.authorization_state",
+        lambda _page, prior_profile=False: AuthorizationState.PIN_REQUIRED,
+    )
+    page = SimpleNamespace(
+        url="https://id.tbank.ru/auth/step",
+        locator=lambda _sel: SimpleNamespace(count=lambda: 4),
+    )
+    capture = TBankCapture()
+    run_automated_sync_flow(
+        page,
+        capture,
+        prior_profile=True,
+        prompt=lambda _m: "",
+        on_stage=lambda _m: None,
+        authorization_policy=AuthorizationPolicy.EXISTING_SESSION_ONLY,
+        authorization_source=AuthorizationSource.SCHEDULED,
+    )
+    assert cred_calls[0] == 0
+    assert capture._stop_message == "pin_required"

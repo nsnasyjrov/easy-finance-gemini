@@ -1722,6 +1722,7 @@ def capture_with_browser(
     automated: bool = False,
     authorization_policy: AuthorizationPolicy = AuthorizationPolicy.BOUNDED_INTERACTIVE_WAIT,
     authorization_source: AuthorizationSource = AuthorizationSource.CLI,
+    on_credential_entry_start: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Open the isolated browser and passively observe responses until Enter or a failure."""
     from threading import Event, Thread
@@ -1883,6 +1884,7 @@ def capture_with_browser(
                         on_stage=on_notice or (lambda _message: None),
                         authorization_policy=authorization_policy,
                         authorization_source=authorization_source,
+                        on_credential_entry_start=on_credential_entry_start,
                     )
                 else:
                     finished = Event()

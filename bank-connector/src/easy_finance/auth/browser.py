@@ -307,42 +307,68 @@ def browser_runtime_metadata(executable: object, *, headless: bool) -> dict[str,
 
 
 def is_app_firefox_profile_active(profile: Path | None = None) -> bool:
-    """Safely check whether the app-owned Firefox profile is still held by a live process.
+    """Fail-closed check whether the app-owned Firefox profile is still held by a live process.
 
     Read-only/non-destructive: never terminates processes and never deletes lock files.
+    Returns True whenever the profile state cannot be reliably verified as idle.
     """
-    target = profile if profile is not None else browser_profile_dir()
-    normalized_target = os.path.normcase(os.path.abspath(str(target)))
+    try:
+        target = profile if profile is not None else browser_profile_dir()
+        normalized_target = os.path.normcase(os.path.abspath(str(target)))
+    except Exception:
+        return True
     try:
         import psutil
-
-        for proc in psutil.process_iter(["name", "cmdline"]):
-            try:
-                name = (proc.info.get("name") or "").casefold()
-                if "firefox" not in name:
-                    continue
-                cmdline = proc.info.get("cmdline") or []
-                for arg in cmdline:
-                    if not isinstance(arg, str):
-                        continue
-                    normalized_arg = os.path.normcase(os.path.abspath(arg)) if (
-                        os.path.isabs(arg) or target.name in arg
-                    ) else os.path.normcase(arg)
-                    if normalized_target in normalized_arg:
-                        return True
-            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-                continue
     except Exception:
-        pass
+        return True
+    try:
+        for proc in psutil.process_iter():
+            try:
+                name = proc.name()
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                continue
+            except Exception:
+                # Fail closed if a live process cannot be identified.
+                return True
+            if "firefox" not in (name or "").casefold():
+                continue
+            try:
+                cmdline = proc.cmdline()
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                continue
+            except Exception:
+                # Cannot verify whether this Firefox instance owns our profile.
+                return True
+            if not cmdline:
+                return True
+            for arg in cmdline:
+                if not isinstance(arg, str):
+                    continue
+                normalized_arg = (
+                    os.path.normcase(os.path.abspath(arg))
+                    if (os.path.isabs(arg) or target.name in arg)
+                    else os.path.normcase(arg)
+                )
+                if normalized_target in normalized_arg:
+                    return True
+    except Exception:
+        return True
+    try:
+        if not target.exists():
+            return False
+    except OSError:
+        return True
     for lock_name in ("parent.lock", "lock"):
         lock_path = target / lock_name
-        if not lock_path.exists():
+        try:
+            exists = lock_path.exists()
+        except OSError:
+            return True
+        if not exists:
             continue
         try:
             with lock_path.open("r+b"):
                 pass
-        except PermissionError:
-            return True
         except OSError:
             return True
     return False

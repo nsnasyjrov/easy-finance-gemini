@@ -673,6 +673,8 @@ class LocalSyncCoordinator:
             state = self._read_unlocked()
             if self._reconcile_abandoned_session(state):
                 self._write_unlocked(state)
+            if bool(state.get("browser_close_blocked")):
+                return False
             if bool(state["in_progress"]) or bool(state["pending_mcp_request"]):
                 return False
             state.update({
@@ -680,6 +682,7 @@ class LocalSyncCoordinator:
                 "owner_pid": os.getpid(),
                 "request_source": "local_cli",
                 "sync_state": "running",
+                "credential_entry_in_progress": False,
                 "last_attempt_at": datetime.fromtimestamp(self._clock(), UTC).isoformat(),
                 "sync_started_at": datetime.fromtimestamp(self._clock(), UTC).isoformat(),
                 "sync_duration_seconds": None,
@@ -688,6 +691,15 @@ class LocalSyncCoordinator:
             self._write_unlocked(state)
         self._record_activity("sync_started", "local_cli", "started")
         return True
+
+    def mark_credential_entry_started(self) -> None:
+        """Persist that automated credential entry has begun for the active run."""
+        with self._locked():
+            state = self._read_unlocked()
+            if not bool(state.get("in_progress")):
+                return
+            state["credential_entry_in_progress"] = True
+            self._write_unlocked(state)
 
     def set_access_control_enabled(self, enabled: bool) -> None:
         """Serialize policy changes with the final permission check at run start."""
@@ -766,6 +778,7 @@ class LocalSyncCoordinator:
                 "owner_pid": os.getpid(),
                 "request_source": "scheduled",
                 "sync_state": "running",
+                "credential_entry_in_progress": False,
                 "last_attempt_at": datetime.fromtimestamp(now, UTC).isoformat(),
                 "sync_started_at": datetime.fromtimestamp(now, UTC).isoformat(),
                 "sync_duration_seconds": None,
@@ -810,6 +823,7 @@ class LocalSyncCoordinator:
                 "request_source": "mcp_approved_locally" if pending else "tray",
                 "last_request_at": now,
                 "sync_state": "running",
+                "credential_entry_in_progress": False,
                 "last_attempt_at": datetime.fromtimestamp(now, UTC).isoformat(),
                 "sync_started_at": datetime.fromtimestamp(now, UTC).isoformat(),
                 "sync_duration_seconds": None,
@@ -969,21 +983,24 @@ class LocalSyncCoordinator:
             update_bank_auth_episode(
                 state, result, failed=failed_requested or result_status == "failed"
             )
+            entry_in_progress = bool(state.get("credential_entry_in_progress"))
+            state["credential_entry_in_progress"] = False
             state["last_sync_outcome"] = request_status
             if classification.browser_close_failed:
                 state["browser_close_blocked"] = True
                 state["scheduler_state"] = "blocked"
                 state["scheduler_reason"] = "context_close_failed"
-            if (
-                classification.credential_entry_unconfirmed
-                or reason in {"invalid_credentials", "additional_verification_required"}
-            ):
-                state["credential_reentry_blocked"] = True
-            elif classification.category in {
+            if classification.category in {
                 SyncOutcomeCategory.SUCCESS,
                 SyncOutcomeCategory.PARTIAL,
             }:
                 state["credential_reentry_blocked"] = False
+            elif (
+                classification.credential_entry_unconfirmed
+                or entry_in_progress
+                or reason in {"invalid_credentials", "additional_verification_required"}
+            ):
+                state["credential_reentry_blocked"] = True
             bank_sync_id = result.get("bank_sync_id") if result else None
             try:
                 state["last_balance_sync_id"] = (
@@ -1050,14 +1067,18 @@ class LocalSyncCoordinator:
         pid = state.get("owner_pid")
         if not isinstance(pid, int) or isinstance(pid, bool) or _process_exists(pid):
             return False
+        was_entering_credentials = bool(state.get("credential_entry_in_progress"))
         state.update({
             "in_progress": False,
             "owner_pid": None,
             "pending_mcp_request": False,
+            "credential_entry_in_progress": False,
             "sync_state": "abandoned_after_process_exit",
             "request_state": "abandoned_after_process_exit",
             "request_completed_at": datetime.now(UTC).isoformat(),
         })
+        if was_entering_credentials:
+            state["credential_reentry_blocked"] = True
         return True
 
     def _expire_pending_request(self, state: dict[str, object]) -> str | None:
@@ -1103,6 +1124,7 @@ def _empty_state() -> dict[str, object]:
         "last_error_code": None,
         "last_error_stage": None,
         "manual_authorization_required": False,
+        "credential_entry_in_progress": False,
         "credential_reentry_blocked": False,
         "browser_close_blocked": False,
         "bank_auth_episode": None,
