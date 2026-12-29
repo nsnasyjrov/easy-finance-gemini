@@ -866,3 +866,155 @@ def test_23_r2_existing_session_only_stays_headless_without_credential_reentry(
     )
     assert cred_calls[0] == 0
     assert capture._stop_message == "pin_required"
+
+
+def test_24_r3_credential_entry_aborted_when_guard_persist_fails(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.auth.policy import AuthorizationPolicy, AuthorizationSource
+    from easy_finance.services.automated_sync import (
+        AuthorizationState,
+        run_automated_sync_flow,
+    )
+    from easy_finance.services.tbank_capture import TBankCapture
+
+    cred_calls = [0]
+
+    class _SpyProvider:
+        failure_code = None
+
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def authenticate(self, _page: object) -> object:
+            cred_calls[0] += 1
+            raise AssertionError("Credential provider must not run when guard persistence fails")
+
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.CredentialManagerTIdProvider",
+        _SpyProvider,
+    )
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.authorization_state",
+        lambda _page, prior_profile=False: AuthorizationState.PIN_REQUIRED,
+    )
+    page = SimpleNamespace(
+        url="https://id.tbank.ru/auth/step",
+        locator=lambda _sel: SimpleNamespace(count=lambda: 4),
+    )
+    capture = TBankCapture()
+
+    def failing_guard() -> None:
+        raise OSError("disk full")
+
+    run_automated_sync_flow(
+        page,
+        capture,
+        prior_profile=True,
+        prompt=lambda _m: "",
+        on_stage=lambda _m: None,
+        authorization_policy=AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+        authorization_source=AuthorizationSource.SCHEDULED,
+        on_credential_entry_start=failing_guard,
+    )
+    assert cred_calls[0] == 0
+    assert capture.stopped is True
+    assert capture._stop_message == "authentication_provider_error"
+
+
+def test_25_r3_memory_barrier_requires_real_firefox_check_even_without_persisted_flag(
+    tmp_path: Path,
+) -> None:
+    from easy_finance.desktop.app import DesktopApplication
+    from easy_finance.desktop.telegram.desktop_adapter import CachedOperationalStatusProvider
+
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    assert coordinator.status(last_sync_at=None)["browser_close_blocked"] is False
+
+    app = DesktopApplication.__new__(DesktopApplication)
+    app.coordinator = coordinator
+    app.telegram_status_provider = CachedOperationalStatusProvider()
+    app._last_scheduler_event = None
+    app.scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: True,
+        access_allowed=lambda: True,
+        mode=SyncMode.HYBRID,
+        interval_seconds=1800,
+        on_state=app._scheduler_state_changed,
+    )
+    # Simulate in-memory barrier set after close_failed while persisted flag failed to save.
+    app.scheduler.mark_browser_close_failed()
+    assert coordinator.status(last_sync_at=None)["browser_close_blocked"] is False
+
+    checks = [0]
+    still_active = [True]
+
+    def probe() -> bool:
+        checks[0] += 1
+        return still_active[0]
+
+    # Must perform actual check and keep barrier active when Firefox is still running.
+    assert app._try_clear_browser_close_barrier(profile_active=probe) is False
+    assert checks[0] == 1
+    assert app.scheduler.browser_close_blocked is True
+    assert coordinator.status(last_sync_at=None)["browser_close_blocked"] is True
+
+    # Clears only once probe confirms Firefox is idle.
+    still_active[0] = False
+    assert app._try_clear_browser_close_barrier(profile_active=probe) is True
+    assert checks[0] == 2
+    assert app.scheduler.browser_close_blocked is False
+    assert coordinator.status(last_sync_at=None)["browser_close_blocked"] is False
+
+
+def test_26_r3_policy_reads_fresh_reentry_guard_after_atomic_reservation(
+    tmp_path: Path,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from easy_finance.auth.policy import AuthorizationPolicy
+    from easy_finance.desktop.app import DesktopApplication
+    from easy_finance.desktop.settings import DesktopSettings
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    state_path = tmp_path / "state.json"
+    coordinator = LocalSyncCoordinator(state_path, cooldown_seconds=1)
+    coordinator.set_scheduler("waiting", None)
+    assert coordinator.status(last_sync_at=None)["credential_reentry_blocked"] is False
+
+    original_begin = coordinator.begin_scheduled_refresh
+
+    def begin_with_concurrent_guard_update(
+        *, expected_access_id: str | None = None
+    ) -> bool:
+        # Simulate another completion flipping credential_reentry_blocked=True between
+        # initial status() read and atomic begin_scheduled_refresh().
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        raw["credential_reentry_blocked"] = True
+        state_path.write_text(json.dumps(raw), encoding="utf-8")
+        return original_begin(expected_access_id=expected_access_id)
+
+    coordinator.begin_scheduled_refresh = (  # type: ignore[method-assign]
+        begin_with_concurrent_guard_update
+    )
+
+    seen_policies: list[AuthorizationPolicy] = []
+    app = DesktopApplication.__new__(DesktopApplication)
+    app.coordinator = coordinator
+    app.settings = SimpleNamespace(access_control_enabled=lambda: False)
+    app._sync_result = None
+
+    def fake_run_manual_sync(
+        *,
+        authorization_policy: AuthorizationPolicy,
+        authorization_source: object,
+        expected_grant_id: str = "",
+    ) -> None:
+        seen_policies.append(authorization_policy)
+        app._sync_result = _success_capture()
+        coordinator.finish_manual_refresh(app._sync_result, failed=False)
+
+    app._run_manual_sync = fake_run_manual_sync  # type: ignore[method-assign]
+    assert app._scheduled_sync() is True
+    assert seen_policies == [AuthorizationPolicy.EXISTING_SESSION_ONLY]

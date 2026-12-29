@@ -820,7 +820,24 @@ def run_automated_sync_flow(
             try:
                 on_credential_entry_start()
             except Exception:
-                pass
+                capture.sync_lifecycle.authorization_state = "auth_required"
+                capture.sync_lifecycle.authorization_at = datetime.now(UTC)
+                capture.browser_diagnostic = {
+                    "stage": "credential_authentication",
+                    "exception_category": "provider_error",
+                }
+                capture._stop("authentication_provider_error")
+                record_auth_diagnostic(
+                    "authorization_missing",
+                    state=AuthorizationState.AUTH_REQUIRED,
+                    outcome="provider_error",
+                    reason="provider_error",
+                )
+                record_auth_diagnostic("check_finished", outcome="provider_error")
+                on_stage(
+                    "Could not persist credential-entry guard; stopped before credential entry."
+                )
+                return False
         on_stage("T-ID quick-login form detected; checking local Credential Manager entry.")
         record_auth_diagnostic("provider_selected", provider="t_id_credential_manager")
         capture.browser_diagnostic = {"stage": "credential_authentication"}

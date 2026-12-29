@@ -725,33 +725,47 @@ class LocalSyncCoordinator:
             self.state_path.with_name("desktop-settings.json")
         ).access_control_enabled()
 
+    def is_credential_reentry_blocked(self) -> bool:
+        """Read the current credential-reentry guard under the coordinator lock."""
+        with self._locked():
+            state = self._read_unlocked()
+            return bool(state.get("credential_reentry_blocked"))
+
     def verify_and_clear_browser_close_barrier(
         self,
         *,
         profile_active: Callable[[], bool] | None = None,
+        force_verify: bool = False,
     ) -> bool:
         """Clear the shared browser-close barrier only after verifying the profile is idle."""
         checker = profile_active or is_app_firefox_profile_active
         cleared = False
         with self._locked():
             state = self._read_unlocked()
-            if not bool(state.get("browser_close_blocked")):
+            persisted_blocked = bool(state.get("browser_close_blocked"))
+            if not persisted_blocked and not force_verify:
                 return True
             try:
                 still_active = bool(checker())
             except Exception:
                 still_active = True
             if still_active:
+                if not persisted_blocked:
+                    state["browser_close_blocked"] = True
+                    state["scheduler_state"] = "blocked"
+                    state["scheduler_reason"] = "context_close_failed"
+                    self._write_unlocked(state)
                 return False
-            state["browser_close_blocked"] = False
-            if (
-                state.get("scheduler_state") == "blocked"
-                and state.get("scheduler_reason") == "context_close_failed"
-            ):
-                state["scheduler_state"] = "idle"
-                state["scheduler_reason"] = None
-            self._write_unlocked(state)
-            cleared = True
+            if persisted_blocked:
+                state["browser_close_blocked"] = False
+                if (
+                    state.get("scheduler_state") == "blocked"
+                    and state.get("scheduler_reason") == "context_close_failed"
+                ):
+                    state["scheduler_state"] = "idle"
+                    state["scheduler_reason"] = None
+                self._write_unlocked(state)
+                cleared = True
         if cleared:
             self._record_activity(
                 "browser_barrier_cleared", "system", "success", reason="context_closed_verified"

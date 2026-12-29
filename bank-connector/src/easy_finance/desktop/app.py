@@ -1189,17 +1189,35 @@ class DesktopApplication:
         draw.text((13, 19), "EF", fill="white", stroke_width=1)
         return image
 
+    def _automatic_auth_policy(self) -> AuthorizationPolicy:
+        """Determine automatic auth policy from fresh state after run reservation (fail-closed)."""
+        try:
+            if hasattr(self.coordinator, "is_credential_reentry_blocked"):
+                blocked = self.coordinator.is_credential_reentry_blocked()
+            else:
+                fresh_state = self.coordinator.status(last_sync_at=None)
+                blocked = bool(fresh_state.get("credential_reentry_blocked"))
+        except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+            blocked = True
+        return (
+            AuthorizationPolicy.EXISTING_SESSION_ONLY
+            if blocked
+            else AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS
+        )
+
     def _try_clear_browser_close_barrier(
         self, *, profile_active: Callable[[], bool] | None = None
     ) -> bool:
         """Verify Firefox profile shutdown and clear coordinator + scheduler barriers together."""
+        scheduler = getattr(self, "scheduler", None)
+        memory_blocked = bool(scheduler is not None and scheduler.browser_close_blocked)
         try:
             cleared = self.coordinator.verify_and_clear_browser_close_barrier(
-                profile_active=profile_active
+                profile_active=profile_active,
+                force_verify=memory_blocked,
             )
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             return False
-        scheduler = getattr(self, "scheduler", None)
         if not cleared:
             if scheduler is not None and not scheduler.browser_close_blocked:
                 scheduler.mark_browser_close_failed()
@@ -1300,11 +1318,7 @@ class DesktopApplication:
                     return "RETRY_LATER"
             return "SKIPPED"
         self._sync_result = None
-        policy = (
-            AuthorizationPolicy.EXISTING_SESSION_ONLY
-            if bool(state.get("credential_reentry_blocked"))
-            else AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS
-        )
+        policy = self._automatic_auth_policy()
         self._run_manual_sync(
             authorization_policy=policy,
             authorization_source=AuthorizationSource.SCHEDULED,
@@ -1434,11 +1448,7 @@ class DesktopApplication:
                         ),
                     ):
                         self._last_request_id = str(request_id)
-                        mcp_policy = (
-                            AuthorizationPolicy.EXISTING_SESSION_ONLY
-                            if bool(state.get("credential_reentry_blocked"))
-                            else AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS
-                        )
+                        mcp_policy = self._automatic_auth_policy()
                         self._launch_sync_thread(
                             authorization_policy=mcp_policy,
                             authorization_source=AuthorizationSource.MCP,
