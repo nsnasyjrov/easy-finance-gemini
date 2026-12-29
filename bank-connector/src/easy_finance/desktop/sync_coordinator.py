@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 import psutil
 
+from easy_finance.auth.browser import is_app_firefox_profile_active
 from easy_finance.auth.browser_diagnostics import safe_browser_diagnostic
 from easy_finance.desktop.activity_journal import ActivityJournal
 from easy_finance.desktop.bank_auth_notifications import (
@@ -504,7 +505,11 @@ class LocalSyncCoordinator:
             state = self._read_unlocked()
             if self._reconcile_abandoned_session(state):
                 self._write_unlocked(state)
-            if bool(state["in_progress"]):
+            if bool(state.get("browser_close_blocked")):
+                rejected_state = "context_close_failed"
+                rejected_request_id = None
+                request_id = None
+            elif bool(state["in_progress"]):
                 rejected_state = "already_running"
                 rejected_request_id = None
                 request_id = None
@@ -532,6 +537,7 @@ class LocalSyncCoordinator:
                     self._write_unlocked(state)
         if rejected_state is not None:
             reason = (
+                "context_close_failed" if rejected_state == "context_close_failed" else
                 "already_running" if rejected_state == "already_running" else
                 "request_pending" if rejected_state == "awaiting_local_confirmation" else
                 "rate_limited"
@@ -707,12 +713,47 @@ class LocalSyncCoordinator:
             self.state_path.with_name("desktop-settings.json")
         ).access_control_enabled()
 
+    def verify_and_clear_browser_close_barrier(
+        self,
+        *,
+        profile_active: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Clear the shared browser-close barrier only after verifying the profile is idle."""
+        checker = profile_active or is_app_firefox_profile_active
+        cleared = False
+        with self._locked():
+            state = self._read_unlocked()
+            if not bool(state.get("browser_close_blocked")):
+                return True
+            try:
+                still_active = bool(checker())
+            except Exception:
+                still_active = True
+            if still_active:
+                return False
+            state["browser_close_blocked"] = False
+            if (
+                state.get("scheduler_state") == "blocked"
+                and state.get("scheduler_reason") == "context_close_failed"
+            ):
+                state["scheduler_state"] = "idle"
+                state["scheduler_reason"] = None
+            self._write_unlocked(state)
+            cleared = True
+        if cleared:
+            self._record_activity(
+                "browser_barrier_cleared", "system", "success", reason="context_closed_verified"
+            )
+        return True
+
     def begin_scheduled_refresh(self, *, expected_access_id: str | None = None) -> bool:
         """Start a permitted scheduled run without consuming the MCP/manual cooldown."""
         with self._locked():
             state = self._read_unlocked()
             if self._reconcile_abandoned_session(state):
                 self._write_unlocked(state)
+            if bool(state.get("browser_close_blocked")):
+                return False
             if self._access_control_enabled() and not self._has_current_access(
                 state, expected_access_id or ""
             ):
@@ -743,6 +784,8 @@ class LocalSyncCoordinator:
             state = self._read_unlocked()
             if self._reconcile_abandoned_session(state):
                 self._write_unlocked(state)
+            if bool(state.get("browser_close_blocked")):
+                return False
             if (approve_mcp_request or expected_access_id is not None) and (
                 self._access_control_enabled()
                 and not self._has_current_access(state, expected_access_id or "")
@@ -927,6 +970,20 @@ class LocalSyncCoordinator:
                 state, result, failed=failed_requested or result_status == "failed"
             )
             state["last_sync_outcome"] = request_status
+            if classification.browser_close_failed:
+                state["browser_close_blocked"] = True
+                state["scheduler_state"] = "blocked"
+                state["scheduler_reason"] = "context_close_failed"
+            if (
+                classification.credential_entry_unconfirmed
+                or reason in {"invalid_credentials", "additional_verification_required"}
+            ):
+                state["credential_reentry_blocked"] = True
+            elif classification.category in {
+                SyncOutcomeCategory.SUCCESS,
+                SyncOutcomeCategory.PARTIAL,
+            }:
+                state["credential_reentry_blocked"] = False
             bank_sync_id = result.get("bank_sync_id") if result else None
             try:
                 state["last_balance_sync_id"] = (
@@ -1046,6 +1103,8 @@ def _empty_state() -> dict[str, object]:
         "last_error_code": None,
         "last_error_stage": None,
         "manual_authorization_required": False,
+        "credential_reentry_blocked": False,
+        "browser_close_blocked": False,
         "bank_auth_episode": None,
         "access_owner_pid": None,
         "access_owner_created_at": None,

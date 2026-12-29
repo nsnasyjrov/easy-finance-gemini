@@ -64,7 +64,12 @@ class CachedOperationalStatusProvider:
     def update_scheduler(self, scheduler: SchedulerSnapshot) -> None:
         with self._lock:
             self._snapshot = replace(
-                self._snapshot, scheduler_state=scheduler.state, sync_mode=scheduler.mode,
-                sync_interval_seconds=scheduler.interval_seconds, sync_paused=scheduler.paused,
+                self._snapshot,
+                scheduler_state=scheduler.state,
+                scheduler_reason=scheduler.last_reason,
+                scheduler_consecutive_failures=scheduler.consecutive_failures,
+                sync_mode=scheduler.mode,
+                sync_interval_seconds=scheduler.interval_seconds,
+                sync_paused=scheduler.paused,
                 next_sync_at=scheduler.next_scheduled_sync_at,
             )

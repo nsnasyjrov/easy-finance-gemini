@@ -491,7 +491,32 @@ class DesktopApplication:
             on_state=self._scheduler_state_changed,
         )
         self.scheduler.set_paused(self.settings.automatic_sync_paused())
-        self._scheduler_state_changed(SchedulerStatus("waiting"))
+        try:
+            persisted = self.coordinator.status(last_sync_at=None)
+        except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+            persisted = {}
+        persisted_state = persisted.get("scheduler_state")
+        persisted_reason = persisted.get("scheduler_reason")
+        persisted_failures = persisted.get("scheduler_consecutive_failures")
+        self.scheduler.restore_barrier_state(
+            browser_close_blocked=bool(persisted.get("browser_close_blocked")),
+            scheduler_state=persisted_state if isinstance(persisted_state, str) else None,
+            scheduler_reason=persisted_reason if isinstance(persisted_reason, str) else None,
+            consecutive_failures=(
+                persisted_failures
+                if isinstance(persisted_failures, int)
+                and not isinstance(persisted_failures, bool)
+                else 0
+            ),
+        )
+        initial_snap = self.scheduler.snapshot()
+        self._scheduler_state_changed(
+            SchedulerStatus(
+                initial_snap.state,
+                initial_snap.last_reason,
+                initial_snap.consecutive_failures,
+            )
+        )
         self.credentials = CredentialStore()
         self.tunnel = TunnelManager(key_provider=self.credentials.get)
         self.mcp_guard = McpConnectionGuard(
@@ -580,6 +605,8 @@ class DesktopApplication:
             last_sync_outcome=cached_status.last_sync_outcome,
             last_sync_notice=cached_status.last_sync_notice,
             scheduler_state=scheduler.state,
+            scheduler_reason=scheduler.last_reason,
+            scheduler_consecutive_failures=scheduler.consecutive_failures,
             sync_mode=scheduler.mode,
             sync_interval_seconds=scheduler.interval_seconds,
             sync_paused=scheduler.paused,
@@ -854,6 +881,8 @@ class DesktopApplication:
                 if isinstance(coordinator_state.get("last_sync_notice"), dict) else None
             ),
             scheduler_state=scheduler.state,
+            scheduler_reason=scheduler.last_reason,
+            scheduler_consecutive_failures=scheduler.consecutive_failures,
             sync_mode=scheduler.mode,
             sync_interval_seconds=scheduler.interval_seconds,
             sync_paused=scheduler.paused,
@@ -1159,6 +1188,15 @@ class DesktopApplication:
         return image
 
     def _manual_refresh(self) -> None:
+        try:
+            state = self.coordinator.status(last_sync_at=None)
+        except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+            state = {}
+        if bool(state.get("browser_close_blocked")):
+            self._notify(
+                "Запуск заблокирован: не подтверждено закрытие предыдущего экземпляра Firefox."
+            )
+            return
         if not self.coordinator.begin_manual_refresh():
             self._notify("Синхронизация уже выполняется или действует ограничение частоты.")
             return
@@ -1185,6 +1223,8 @@ class DesktopApplication:
             state = self.coordinator.status(last_sync_at=None)
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             return "RETRY_LATER"
+        if bool(state.get("browser_close_blocked")):
+            return "BROWSER_CLOSE_FAILED"
         if state.get("pending_mcp_request"):
             try:
                 self.coordinator.activity_record(
@@ -1192,7 +1232,7 @@ class DesktopApplication:
                 )
             except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
                 return "RETRY_LATER"
-            return True
+            return "SKIPPED"
         try:
             started = self.coordinator.begin_scheduled_refresh(
                 expected_access_id=grant_id or None
@@ -1200,6 +1240,12 @@ class DesktopApplication:
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             return "RETRY_LATER"
         if not started:
+            try:
+                current_state = self.coordinator.status(last_sync_at=None)
+                if bool(current_state.get("browser_close_blocked")):
+                    return "BROWSER_CLOSE_FAILED"
+            except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+                return "RETRY_LATER"
             try:
                 self.coordinator.activity_record(
                     "scheduled_skipped", "scheduled", "skipped", reason="already_running"
@@ -1211,10 +1257,15 @@ class DesktopApplication:
                 current_access = self.access.status()
                 if not current_access.pass_access_on or current_access.grant_id != grant_id:
                     return "RETRY_LATER"
-            return True
+            return "SKIPPED"
         self._sync_result = None
+        policy = (
+            AuthorizationPolicy.EXISTING_SESSION_ONLY
+            if bool(state.get("credential_reentry_blocked"))
+            else AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS
+        )
         self._run_manual_sync(
-            authorization_policy=AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+            authorization_policy=policy,
             authorization_source=AuthorizationSource.SCHEDULED,
             expected_grant_id=grant_id,
         )
@@ -1320,6 +1371,7 @@ class DesktopApplication:
                     and self.settings.allow_mcp_refresh_requests()
                     and not self.settings.automatic_sync_paused()
                     and not state.get("manual_authorization_required")
+                    and not state.get("browser_close_blocked")
                     and access_allowed
                 )
                 if not access_allowed and access_reason in {
@@ -1335,12 +1387,19 @@ class DesktopApplication:
                         ),
                     ):
                         self._last_request_id = str(request_id)
+                        mcp_policy = (
+                            AuthorizationPolicy.EXISTING_SESSION_ONLY
+                            if bool(state.get("credential_reentry_blocked"))
+                            else AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS
+                        )
                         self._launch_sync_thread(
-                            authorization_policy=AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+                            authorization_policy=mcp_policy,
                             authorization_source=AuthorizationSource.MCP,
                         )
                 else:
-                    if self.settings.automatic_sync_paused():
+                    if state.get("browser_close_blocked"):
+                        reason = "context_close_failed"
+                    elif self.settings.automatic_sync_paused():
                         reason = "user_paused"
                     elif state.get("manual_authorization_required"):
                         reason = "auth_required"
@@ -1979,8 +2038,11 @@ class DesktopApplication:
                     self.scheduler.require_auth()
                 elif _confirmed_operations_sync(result):
                     # Bank authorization does not renew or recreate local consent.
-                    self.scheduler.clear_auth_required()
-                    self.scheduler.clear_blocked()
+                    if hasattr(self.scheduler, "record_confirmed_success"):
+                        self.scheduler.record_confirmed_success()
+                    else:
+                        self.scheduler.clear_auth_required()
+                        self.scheduler.clear_blocked()
             finally:
                 self._sync_result = result
                 self._sync_completed.set()

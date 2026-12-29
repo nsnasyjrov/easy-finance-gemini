@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
 from easy_finance.account_targets import PRIORITY_ACCOUNTS
+from easy_finance.desktop.sync_classification import format_reason_label
 from easy_finance.desktop.sync_scheduler import SYNC_INTERVAL_PRESETS, SyncMode
 from easy_finance.desktop.telegram.activity import (
     ActivityRecorder,
@@ -39,6 +40,8 @@ class OperationalSnapshot:
     last_sync_outcome: str | None
     last_sync_notice: str | None = None
     scheduler_state: str | None = None
+    scheduler_reason: str | None = None
+    scheduler_consecutive_failures: int = 0
     sync_mode: SyncMode | None = None
     sync_interval_seconds: int | None = None
     sync_paused: bool = False
@@ -88,6 +91,7 @@ _MODE_LABELS = {
 _SCHEDULER_LABELS = {
     "waiting": "Ожидание", "idle": "Готов", "running": "Выполняется",
     "paused": "На паузе", "waiting_access": "Ожидает локального допуска",
+    "degraded": "Деградация (редкие повторы)",
     "AUTH_REQUIRED": "Требуется вход в банк", "blocked": "Заблокирован после ошибки",
 }
 _INTERVAL_LABELS = dict(zip(
@@ -576,7 +580,15 @@ class TelegramCommandService:
         lines = ["🔄 Синхронизация", f"Режим: {mode_label}",
                  f"Интервал: {_interval_label(interval)}",
                  f"Планировщик: {_SCHEDULER_LABELS.get(state or '', 'неизвестно')}",
-                 f"Следующий запуск: {next_run}", f"Последняя синхронизация: {last}"]
+                 f"Следующий запуск: {next_run}"]
+        if status.scheduler_consecutive_failures > 0:
+            lines.append(
+                f"Последовательных ошибок: {status.scheduler_consecutive_failures}"
+            )
+        if status.scheduler_reason:
+            reason_text = format_reason_label(status.scheduler_reason) or status.scheduler_reason
+            lines.append(f"Причина ожидания: {reason_text}")
+        lines.append(f"Последняя синхронизация: {last}")
         if status.last_sync_notice:
             lines.append(status.last_sync_notice)
         if message:
@@ -731,10 +743,32 @@ class TelegramCommandService:
             outcome = _SYNC_LABELS.get(status.last_sync_outcome or "", "Неизвестно")
             timestamp = self._local_time(status.last_sync_at)
             last_sync = f"{timestamp} — {outcome}"
-        return (
-            f"📍 Статус\nDesktop: {desktop}\nMCP: {mcp}\nЛокальный допуск: {access}\n"
-            f"Последняя синхронизация: {last_sync}"
-        )
+        status_lines = [
+            "📍 Статус",
+            f"Desktop: {desktop}",
+            f"MCP: {mcp}",
+            f"Локальный допуск: {access}",
+            f"Последняя синхронизация: {last_sync}",
+        ]
+        if status.scheduler_state == "degraded" or status.scheduler_consecutive_failures > 0:
+            sched_label = _SCHEDULER_LABELS.get(status.scheduler_state or "", "неизвестно")
+            status_lines.append(f"Планировщик: {sched_label}")
+            if status.scheduler_consecutive_failures > 0:
+                status_lines.append(
+                    f"Последовательных ошибок: {status.scheduler_consecutive_failures}"
+                )
+            if status.scheduler_reason:
+                reason_text = (
+                    format_reason_label(status.scheduler_reason) or status.scheduler_reason
+                )
+                status_lines.append(f"Причина ожидания: {reason_text}")
+            if status.next_sync_at is not None and status.scheduler_state in {
+                "waiting", "idle", "degraded",
+            }:
+                zone = self._finance.zone if self._finance else None
+                next_retry = status.next_sync_at.astimezone(zone).strftime("%d.%m %H:%M")
+                status_lines.append(f"Следующий повтор: {next_retry}")
+        return "\n".join(status_lines)
 
 
 async def send_with_rate_limit_retry(

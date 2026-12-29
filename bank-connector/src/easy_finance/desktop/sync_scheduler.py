@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import NamedTuple
 
+from easy_finance.auth.browser import is_app_firefox_profile_active
 from easy_finance.desktop.sync_coordinator import CoordinatorBusy, CoordinatorStateUnavailable
 
 DEFAULT_SYNC_INTERVAL_SECONDS = 23 * 60
@@ -142,6 +143,7 @@ class AutonomousSyncScheduler:
     def run_due(self, *, now: float | None = None) -> None:
         current = self.clock() if now is None else now
         skipped: SchedulerStatus | None = None
+        previous_state = "waiting"
         with self._lock:
             if self.state in {"blocked", "AUTH_REQUIRED"} or self.browser_close_blocked:
                 if self._pending:
@@ -212,6 +214,7 @@ class AutonomousSyncScheduler:
                             self.next_scheduled_sync_at = datetime.fromtimestamp(
                                 current + self.interval_seconds, UTC
                             )
+                        previous_state = self.state
                         self._pending = False
                         self._running = True
                         self.state = "running"
@@ -241,6 +244,19 @@ class AutonomousSyncScheduler:
                 self.state = "idle"
                 self.consecutive_failures = 0
                 self.last_failure_reason = None
+            elif outcome == "SKIPPED":
+                # A skipped run must not reset failure counters or leave degraded/retry state.
+                self._pending = False
+                self.state = (
+                    previous_state
+                    if previous_state in {"degraded", "waiting", "idle"}
+                    else "waiting"
+                )
+                if self.next_scheduled_sync_at.timestamp() <= finished_at:
+                    self.next_scheduled_sync_at = datetime.fromtimestamp(
+                        finished_at + self.interval_seconds, UTC
+                    )
+                final_reason = self.last_failure_reason
             elif outcome == "RETRY_TRANSIENT" or (
                 isinstance(outcome, str) and outcome.startswith("RETRY_TRANSIENT:")
             ):
@@ -306,16 +322,63 @@ class AutonomousSyncScheduler:
             )
         )
 
-    def confirm_browser_closed(self) -> bool:
-        """Release the browser-close barrier once shutdown is verified."""
+    def record_confirmed_success(self) -> None:
+        """Close any recovery episode after a confirmed sync from any channel."""
+        with self._lock:
+            self.consecutive_failures = 0
+            self.last_failure_reason = None
+            if not self.browser_close_blocked:
+                self.state = "idle"
+            current_state = self.state
+            reason = self.last_failure_reason
+        self._emit(SchedulerStatus(current_state, reason, 0))
+
+    def restore_barrier_state(
+        self,
+        *,
+        browser_close_blocked: bool,
+        scheduler_state: str | None = None,
+        scheduler_reason: str | None = None,
+        consecutive_failures: int = 0,
+    ) -> None:
+        """Restore persisted failure/barrier state on Desktop restart."""
+        with self._lock:
+            if isinstance(consecutive_failures, int) and consecutive_failures >= 0:
+                self.consecutive_failures = consecutive_failures
+            if browser_close_blocked:
+                self.browser_close_blocked = True
+                self._pending = False
+                self.state = "blocked"
+                self.last_failure_reason = "context_close_failed"
+                return
+            if scheduler_state == "AUTH_REQUIRED":
+                self.state = "AUTH_REQUIRED"
+                self.last_failure_reason = "auth_required"
+            elif scheduler_state == "degraded":
+                self.state = "degraded"
+                self.last_failure_reason = scheduler_reason
+
+    def confirm_browser_closed(
+        self, *, verifier: Callable[[], bool] | None = None
+    ) -> bool:
+        """Release the browser-close barrier only after verifying the profile is idle."""
+        checker = verifier or is_app_firefox_profile_active
         with self._lock:
             if not self.browser_close_blocked or self._running or self._closed:
+                return False
+            try:
+                still_active = bool(checker())
+            except Exception:
+                still_active = True
+            if still_active:
                 return False
             self.browser_close_blocked = False
             if self.state == "blocked" and self.last_failure_reason == "context_close_failed":
                 self.state = "idle"
                 self.last_failure_reason = None
-        self._emit(SchedulerStatus(self.state, consecutive_failures=self.consecutive_failures))
+            current_state = self.state
+            count = self.consecutive_failures
+        self._emit(SchedulerStatus(current_state, consecutive_failures=count))
         self._wake.set()
         return True
 

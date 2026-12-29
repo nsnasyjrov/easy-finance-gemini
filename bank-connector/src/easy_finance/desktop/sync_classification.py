@@ -133,6 +133,7 @@ SAFE_MCP_DECLINE_REASONS = frozenset({
     "user_paused",
     "local_access_required",
     "auth_required",
+    "context_close_failed",
     "coordinator_busy",
     "state_unavailable",
     "invalid_state",
@@ -149,6 +150,29 @@ class SyncClassification(NamedTuple):
     financial_data_saved: bool
     failure_record_saved: bool
     scheduler_ready: bool
+    credential_entry_unconfirmed: bool = False
+
+
+def credential_entry_attempted(result: dict[str, object] | None) -> bool:
+    """True when the run already attempted automated credential entry (e.g. T-ID)."""
+    if not result:
+        return False
+    if result.get("last_error_stage") == "credential_authentication":
+        return True
+    browser_diag = result.get("browser_diagnostic")
+    if isinstance(browser_diag, dict) and browser_diag.get("stage") == "credential_authentication":
+        return True
+    diagnostics = result.get("authorization_diagnostics")
+    if isinstance(diagnostics, list):
+        for event in diagnostics:
+            if not isinstance(event, dict):
+                continue
+            if (
+                event.get("provider") == "t_id_credential_manager"
+                and event.get("event") in {"provider_selected", "provider_result"}
+            ):
+                return True
+    return False
 
 
 def _lifecycle_dict(result: dict[str, object] | None) -> dict[str, object]:
@@ -302,6 +326,7 @@ def classify_sync_result(
 
     if stop_code in UNCERTAIN_AUTH_REASONS or error_code in UNCERTAIN_AUTH_REASONS:
         code = stop_code if stop_code in UNCERTAIN_AUTH_REASONS else error_code
+        entry_unconfirmed = credential_entry_attempted(result)
         return SyncClassification(
             category=SyncOutcomeCategory.AUTH_UNCERTAIN,
             reason_code=code,
@@ -312,6 +337,7 @@ def classify_sync_result(
             financial_data_saved=financial_data_saved,
             failure_record_saved=failure_record_saved,
             scheduler_ready=True,
+            credential_entry_unconfirmed=entry_unconfirmed,
         )
 
     if error_code in CRITICAL_CODES or stop_code in CRITICAL_CODES:

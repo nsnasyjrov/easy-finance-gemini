@@ -235,7 +235,9 @@ def test_7_browser_close_failed_blocks_new_context_until_confirmed() -> None:
     assert scheduler.browser_close_blocked is True
     assert not scheduler.clear_blocked()
     assert not scheduler.request_sync(clear_blocked=True)
-    assert scheduler.confirm_browser_closed()
+    assert not scheduler.confirm_browser_closed(verifier=lambda: True)
+    assert scheduler.browser_close_blocked is True
+    assert scheduler.confirm_browser_closed(verifier=lambda: False)
     assert scheduler.state == "idle"
     assert calls == 1
 
@@ -355,7 +357,13 @@ def test_12_pause_and_single_flight_prevent_parallel_runs() -> None:
 
 def test_13_mcp_decline_preserves_specific_reason(tmp_path: Path) -> None:
     for idx, expected in enumerate(
-        ("auth_required", "coordinator_busy", "state_unavailable", "invalid_state")
+        (
+            "auth_required",
+            "context_close_failed",
+            "coordinator_busy",
+            "state_unavailable",
+            "invalid_state",
+        )
     ):
         coordinator = LocalSyncCoordinator(
             tmp_path / f"state-{idx}.json",
@@ -366,3 +374,230 @@ def test_13_mcp_decline_preserves_specific_reason(tmp_path: Path) -> None:
         coordinator.decline_mcp_request(reason=expected)
         events = coordinator.activity_events(limit=10)
         assert events[0]["reason"] == expected
+
+
+def test_14_integration_unconfirmed_credential_entry_blocks_reentry(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.auth.policy import AuthorizationPolicy
+    from easy_finance.desktop.app import DesktopApplication
+    from easy_finance.desktop.settings import DesktopSettings
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    assert coordinator.begin_scheduled_refresh() is True
+
+    unconfirmed_after_entry = _failed_capture(
+        stop_reason="authorization_not_confirmed",
+        error_code="authorization_not_confirmed",
+        error_stage="credential_authentication",
+    )
+    unconfirmed_after_entry["authorization_diagnostics"] = [
+        {"event": "provider_selected", "provider": "t_id_credential_manager"},
+        {
+            "event": "provider_result",
+            "provider": "t_id_credential_manager",
+            "outcome": "not_confirmed",
+        },
+    ]
+    classified = classify_sync_result(unconfirmed_after_entry, failed=True)
+    assert classified.category is SyncOutcomeCategory.AUTH_UNCERTAIN
+    assert classified.credential_entry_unconfirmed is True
+
+    coordinator.finish_manual_refresh(unconfirmed_after_entry, failed=True)
+    state = coordinator.status(last_sync_at=None)
+    assert state["credential_reentry_blocked"] is True
+
+    # Next scheduled sync must use EXISTING_SESSION_ONLY, never re-entering credentials.
+    seen_policies: list[AuthorizationPolicy] = []
+    app = DesktopApplication.__new__(DesktopApplication)
+    app.coordinator = coordinator
+    app.settings = SimpleNamespace(access_control_enabled=lambda: False)
+    app._sync_result = None
+
+    def fake_run_manual_sync(
+        *,
+        authorization_policy: AuthorizationPolicy,
+        authorization_source: object,
+        expected_grant_id: str = "",
+    ) -> None:
+        seen_policies.append(authorization_policy)
+        app._sync_result = _success_capture()
+        coordinator.finish_manual_refresh(app._sync_result, failed=False)
+
+    app._run_manual_sync = fake_run_manual_sync  # type: ignore[method-assign]
+    outcome = app._scheduled_sync()
+    assert outcome is True
+    assert seen_policies == [AuthorizationPolicy.EXISTING_SESSION_ONLY]
+    assert coordinator.status(last_sync_at=None)["credential_reentry_blocked"] is False
+
+
+def test_15_integration_close_failed_blocks_all_channels_and_survives_restart(
+    tmp_path: Path,
+) -> None:
+    from easy_finance.desktop.settings import DesktopSettings
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    state_path = tmp_path / "state.json"
+    coordinator = LocalSyncCoordinator(state_path, cooldown_seconds=1)
+    assert coordinator.begin_scheduled_refresh() is True
+
+    close_failed_result = _failed_capture(
+        stop_reason="browser_error",
+        error_code="browser_playwright_error",
+        browser_session_state="close_failed",
+    )
+    coordinator.finish_manual_refresh(close_failed_result, failed=True)
+
+    # All channels are blocked while barrier is active.
+    assert coordinator.begin_manual_refresh() is False
+    assert coordinator.begin_scheduled_refresh() is False
+    mcp_res = coordinator.request_from_mcp(locally_enabled=True)
+    assert mcp_res["accepted"] is False
+    assert mcp_res["state"] == "context_close_failed"
+
+    # Simulated Desktop restart: fresh coordinator + scheduler on the same state file.
+    restarted_coordinator = LocalSyncCoordinator(state_path, cooldown_seconds=1)
+    persisted = restarted_coordinator.status(last_sync_at=None)
+    assert persisted["browser_close_blocked"] is True
+
+    restarted_scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: True,
+        access_allowed=lambda: True,
+        mode=SyncMode.HYBRID,
+        interval_seconds=1800,
+    )
+    restarted_scheduler.restore_barrier_state(
+        browser_close_blocked=bool(persisted["browser_close_blocked"]),
+        scheduler_state=str(persisted["scheduler_state"]),
+        scheduler_reason=(
+            str(persisted["scheduler_reason"])
+            if persisted.get("scheduler_reason") is not None
+            else None
+        ),
+    )
+    assert restarted_scheduler.state == "blocked"
+    assert restarted_scheduler.browser_close_blocked is True
+    assert restarted_coordinator.begin_manual_refresh() is False
+    assert restarted_coordinator.begin_scheduled_refresh() is False
+    assert restarted_coordinator.request_from_mcp(locally_enabled=True)["accepted"] is False
+
+    # Barrier refuses to clear while profile is still active.
+    assert restarted_coordinator.verify_and_clear_browser_close_barrier(
+        profile_active=lambda: True
+    ) is False
+    assert restarted_coordinator.status(last_sync_at=None)["browser_close_blocked"] is True
+
+    # Barrier clears only once profile shutdown is verified.
+    assert restarted_coordinator.verify_and_clear_browser_close_barrier(
+        profile_active=lambda: False
+    ) is True
+    assert restarted_coordinator.status(last_sync_at=None)["browser_close_blocked"] is False
+    assert restarted_coordinator.begin_scheduled_refresh() is True
+
+
+def test_16_integration_skipped_run_preserves_failure_counter_and_degraded(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.desktop.app import DesktopApplication
+
+    now = [1000.0]
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    app = DesktopApplication.__new__(DesktopApplication)
+    app.coordinator = coordinator
+    app.settings = SimpleNamespace(access_control_enabled=lambda: False)
+    app._sync_result = None
+
+    scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: "RETRY_TRANSIENT:browser_timeout",
+        access_allowed=lambda: True,
+        mode=SyncMode.HYBRID,
+        interval_seconds=1800,
+        clock=lambda: now[0],
+    )
+    # Drive scheduler into degraded (4 consecutive failures).
+    for _ in range(4):
+        scheduler.next_scheduled_sync_at = datetime.fromtimestamp(now[0], UTC)
+        scheduler.run_due(now=now[0])
+        now[0] = scheduler.next_scheduled_sync_at.timestamp()
+
+    assert scheduler.state == "degraded"
+    assert scheduler.consecutive_failures == 4
+
+    # Queue a pending MCP request so _scheduled_sync skips instead of running.
+    req = coordinator.request_from_mcp(locally_enabled=True)
+    assert req["accepted"] is True
+    scheduler.sync_action = app._scheduled_sync
+    scheduler.next_scheduled_sync_at = datetime.fromtimestamp(now[0], UTC)
+    scheduler.run_due(now=now[0])
+
+    assert scheduler.state == "degraded"
+    assert scheduler.consecutive_failures == 4
+    assert scheduler.last_failure_reason == "browser_timeout"
+
+
+def test_17_integration_manual_confirmed_success_closes_recovery_episode() -> None:
+    now = [1000.0]
+    scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: "RETRY_TRANSIENT:browser_playwright_error",
+        access_allowed=lambda: True,
+        mode=SyncMode.HYBRID,
+        interval_seconds=1800,
+        clock=lambda: now[0],
+    )
+    for _ in range(4):
+        scheduler.next_scheduled_sync_at = datetime.fromtimestamp(now[0], UTC)
+        scheduler.run_due(now=now[0])
+        now[0] = scheduler.next_scheduled_sync_at.timestamp()
+
+    assert scheduler.state == "degraded"
+    assert scheduler.consecutive_failures == 4
+
+    # Confirmed manual sync (Desktop Tray / Telegram / MCP) closes the episode.
+    scheduler.record_confirmed_success()
+    snap = scheduler.snapshot()
+    assert snap.state == "idle"
+    assert snap.consecutive_failures == 0
+    assert snap.last_reason is None
+
+
+def test_18_integration_telegram_displays_degraded_failures_reason_and_next_retry(
+) -> None:
+    from easy_finance.desktop.telegram.desktop_adapter import CachedOperationalStatusProvider
+    from easy_finance.desktop.telegram.handlers import TelegramCommandService
+    from easy_finance.desktop.telegram.pairing import PairingManager
+
+    now = [1_700_000_000.0]
+    provider = CachedOperationalStatusProvider()
+    scheduler = AutonomousSyncScheduler(
+        sync_action=lambda: "RETRY_TRANSIENT:browser_playwright_error",
+        access_allowed=lambda: True,
+        mode=SyncMode.HYBRID,
+        interval_seconds=1800,
+        clock=lambda: now[0],
+    )
+    for _ in range(4):
+        scheduler.next_scheduled_sync_at = datetime.fromtimestamp(now[0], UTC)
+        scheduler.run_due(now=now[0])
+        now[0] = scheduler.next_scheduled_sync_at.timestamp()
+
+    provider.update_scheduler(scheduler.snapshot())
+    service = TelegramCommandService(
+        pairing=PairingManager(),
+        status_provider=provider,
+    )
+
+    sync_reply = service._sync_view()
+    assert "Деградация (редкие повторы)" in sync_reply.text
+    assert "Последовательных ошибок: 4" in sync_reply.text
+    assert "Playwright" in sync_reply.text
+    assert "не запланирован" not in sync_reply.text
+    assert "заблокирован" not in sync_reply.text
+
+    status_text = service.format_status(provider.snapshot())
+    assert "Деградация (редкие повторы)" in status_text
+    assert "Последовательных ошибок: 4" in status_text
+    assert "Playwright" in status_text
+    assert "Следующий повтор:" in status_text

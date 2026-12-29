@@ -306,6 +306,48 @@ def browser_runtime_metadata(executable: object, *, headless: bool) -> dict[str,
     return metadata
 
 
+def is_app_firefox_profile_active(profile: Path | None = None) -> bool:
+    """Safely check whether the app-owned Firefox profile is still held by a live process.
+
+    Read-only/non-destructive: never terminates processes and never deletes lock files.
+    """
+    target = profile if profile is not None else browser_profile_dir()
+    normalized_target = os.path.normcase(os.path.abspath(str(target)))
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            try:
+                name = (proc.info.get("name") or "").casefold()
+                if "firefox" not in name:
+                    continue
+                cmdline = proc.info.get("cmdline") or []
+                for arg in cmdline:
+                    if not isinstance(arg, str):
+                        continue
+                    normalized_arg = os.path.normcase(os.path.abspath(arg)) if (
+                        os.path.isabs(arg) or target.name in arg
+                    ) else os.path.normcase(arg)
+                    if normalized_target in normalized_arg:
+                        return True
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
+    except Exception:
+        pass
+    for lock_name in ("parent.lock", "lock"):
+        lock_path = target / lock_name
+        if not lock_path.exists():
+            continue
+        try:
+            with lock_path.open("r+b"):
+                pass
+        except PermissionError:
+            return True
+        except OSError:
+            return True
+    return False
+
+
 @contextmanager
 def persistent_firefox_context(
     playwright: Any, *, headless: bool = False
