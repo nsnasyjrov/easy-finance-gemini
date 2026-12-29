@@ -296,6 +296,11 @@ class SyncStatus(OutputModel):
     sync_mode: str = "scheduled"
     sync_interval_seconds: int = DEFAULT_SYNC_INTERVAL_SECONDS
     scheduler_state: str = "stopped"
+    scheduler_reason: str | None = None
+    scheduler_consecutive_failures: int = 0
+    user_action_required: bool = False
+    last_sync_run_id: str | None = None
+    last_sync_outcome: str | None = None
     pass_access_on: bool = False
     access_expires_at: datetime | None = None
     access_remaining_seconds: int = 0
@@ -890,6 +895,16 @@ def create_mcp_server(database: Path) -> FastMCP:
             "sync_mode": mode.value,
             "sync_interval_seconds": settings.sync_interval_seconds(),
             "scheduler_state": str(state.get("scheduler_state", "stopped")),
+            "scheduler_reason": cast(str | None, state.get("scheduler_reason")),
+            "scheduler_consecutive_failures": (
+                state["scheduler_consecutive_failures"]
+                if isinstance(state.get("scheduler_consecutive_failures"), int)
+                and not isinstance(state.get("scheduler_consecutive_failures"), bool)
+                else 0
+            ),
+            "user_action_required": bool(state.get("manual_authorization_required")),
+            "last_sync_run_id": cast(str | None, state.get("last_sync_run_id")),
+            "last_sync_outcome": cast(str | None, state.get("last_sync_outcome")),
             "pass_access_on": authorized,
             "access_expires_at": (
                 datetime.fromtimestamp(now_wall + remaining, UTC)

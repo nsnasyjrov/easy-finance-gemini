@@ -24,26 +24,18 @@ from easy_finance.desktop.bank_auth_notifications import (
     bank_auth_episode_id,
     update_bank_auth_episode,
 )
+from easy_finance.desktop.sync_classification import (
+    ERROR_REASON_LABELS,
+    SAFE_MCP_DECLINE_REASONS,
+    SyncOutcomeCategory,
+    classify_sync_result,
+)
 from easy_finance.desktop.sync_summary import sync_summary_data, telegram_summary_data
 
 DEFAULT_TTL_SECONDS = 300
 DEFAULT_REQUEST_COOLDOWN_SECONDS = 300
 AUTOMATIC_BANK_SYNC_ENABLED = True
-_SAFE_ERROR_CODES = {
-    "auth_required", "pin_required",
-    "authorization_timeout", "additional_verification_required", "session_expired",
-    "invalid_credentials", "authentication_provider_error", "authorization_not_confirmed",
-    "quick_login_form_not_detected", "t_id_credential_missing", "t_id_form_not_ready",
-    "authorization_policy_not_applicable",
-    "access_denied", "unexpected_response", "invalid_response",
-    "accounts_response_timeout", "operations_response_timeout",
-    "accounts_manual_navigation_cancelled", "operations_manual_navigation_cancelled",
-    "accounts_navigation_unavailable",
-    "browser_error", "browser_timeout", "browser_target_closed", "browser_playwright_error",
-    "browser_os_error", "browser_unexpected_error", "accounts_not_captured",
-    "operations_not_captured",
-    "local_capture_error",
-}
+_SAFE_ERROR_CODES = set(ERROR_REASON_LABELS)
 _SAFE_STAGES = {
     "start_playwright", "launch_firefox_context", "install_network_guard",
     "open_sync_login", "open_bank_homepage", "automated_auth_and_navigation",
@@ -356,23 +348,35 @@ class LocalSyncCoordinator:
         )
 
     def set_scheduler(
-        self, state: str, next_run_at: float | None, reason: str | None = None
+        self,
+        state: str,
+        next_run_at: float | None,
+        reason: str | None = None,
+        *,
+        consecutive_failures: int = 0,
     ) -> None:
         safe_states = {
-            "waiting", "waiting_access", "running", "idle", "blocked", "paused",
+            "waiting", "waiting_access", "running", "idle", "blocked", "degraded", "paused",
             "AUTH_REQUIRED",
         }
         if state not in safe_states:
             state = "waiting"
         with self._locked():
             data = self._read_unlocked()
-            safe_reasons = {
+            safe_reasons = set(ERROR_REASON_LABELS) | {
                 "sync_blocked", "auth_required", "user_paused", "local_access_required",
-                "coordinator_busy", "state_unavailable",
+                "coordinator_busy", "state_unavailable", "context_close_failed",
             }
             data.update({
                 "scheduler_state": state,
                 "scheduler_reason": reason if reason in safe_reasons else None,
+                "scheduler_consecutive_failures": (
+                    consecutive_failures
+                    if isinstance(consecutive_failures, int)
+                    and not isinstance(consecutive_failures, bool)
+                    and consecutive_failures >= 0
+                    else 0
+                ),
                 "next_scheduled_sync_epoch": next_run_at,
             })
             self._write_unlocked(data)
@@ -821,10 +825,7 @@ class LocalSyncCoordinator:
         )
 
     def decline_mcp_request(self, *, reason: str = "user_declined") -> None:
-        safe_reason = reason if reason in {
-            "user_declined", "request_expired", "local_permission_disabled",
-            "user_paused", "local_access_required",
-        } else "user_declined"
+        safe_reason = reason if reason in SAFE_MCP_DECLINE_REASONS else "user_declined"
         request_id: str | None = None
         declined = False
         with self._locked():
@@ -868,12 +869,10 @@ class LocalSyncCoordinator:
             failed_requested = failed
             # A committed partial capture remains usable even if collection stopped.
             failed = result_status == "failed" or (failed and result_status != "partial")
-            needs_auth = reason in {
-                "session_expired", "authorization_timeout", "additional_verification_required",
-                "pin_required", "auth_required", "invalid_credentials",
-                "authentication_provider_error", "authorization_not_confirmed",
-                "quick_login_form_not_detected", "t_id_credential_missing", "t_id_form_not_ready",
-            }
+            classification = classify_sync_result(result, failed=failed_requested)
+            needs_auth = (
+                classification.category is SyncOutcomeCategory.AUTH_ACTION_REQUIRED
+            )
             completed_at = self._clock()
             started_at = _as_timestamp(state.get("sync_started_at"))
             duration_seconds = (
@@ -1057,6 +1056,7 @@ def _empty_state() -> dict[str, object]:
         "access_state": "LOCKED",
         "scheduler_state": "stopped",
         "scheduler_reason": None,
+        "scheduler_consecutive_failures": 0,
         "next_scheduled_sync_epoch": None,
         "last_sync_peak_ram_mb": None,
         "last_sync_average_cpu_percent": None,

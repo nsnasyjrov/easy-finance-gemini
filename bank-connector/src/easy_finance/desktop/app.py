@@ -59,6 +59,15 @@ from easy_finance.desktop.overview import format_financial_overview, format_over
 from easy_finance.desktop.runtime_diagnostics import record_runtime_event
 from easy_finance.desktop.settings import DesktopSettings
 from easy_finance.desktop.singleton import WindowsSingleton
+from easy_finance.desktop.sync_classification import (
+    SyncOutcomeCategory,
+    classify_sync_result,
+    format_reason_label,
+)
+from easy_finance.desktop.sync_classification import (
+    confirmed_operations_sync as _confirmed_operations_sync,
+)
+from easy_finance.desktop.sync_classification import requires_manual_auth as _requires_manual_auth
 from easy_finance.desktop.sync_coordinator import (
     CoordinatorBusy,
     CoordinatorStateUnavailable,
@@ -134,13 +143,6 @@ _UI_ERROR_MESSAGES = {
     "operations_not_captured": "Данные операций не были получены.",
     "local_capture_error": "Локальная ошибка запуска сбора; чувствительные подробности скрыты.",
 }
-_AUTH_REQUIRED_STOP_REASONS = frozenset({
-    "authorization_timeout", "authorization_not_confirmed",
-    "additional_verification_required", "session_expired", "auth_required",
-    "pin_required", "invalid_credentials", "authentication_provider_error",
-    "quick_login_form_not_detected", "t_id_credential_missing", "t_id_form_not_ready",
-    "authorization_policy_not_applicable",
-})
 _ACTIVITY_SOURCE_LABELS = {
     "tray": "Трей", "scheduled": "Планировщик", "local_cli": "Локальный CLI",
     "mcp": "MCP", "system": "Система", "telegram": "Telegram",
@@ -267,6 +269,7 @@ _SYNC_STATE_LABELS = {
     "auth_required": "Требуется авторизация", "AUTH_REQUIRED": "Требуется авторизация",
     "waiting_access": "Ожидает локальный допуск", "waiting": "Ожидает запуска",
     "paused": "Приостановлен", "blocked": "Заблокирован",
+    "degraded": "Деградация (редкие повторы)",
     "declined_locally": "Отклонено локально", "request_expired": "Запрос истёк",
     "abandoned_after_process_exit": "Прервано после завершения процесса",
 }
@@ -309,57 +312,29 @@ def should_notify_sync_result(result: dict[str, object] | None) -> bool:
     )
 
 
-def _requires_manual_auth(result: dict[str, object] | None) -> bool:
-    return bool(result and result.get("stop_reason") in _AUTH_REQUIRED_STOP_REASONS)
-
-
-def _confirmed_operations_sync(result: dict[str, object] | None) -> bool:
-    """Treat a persisted Operations response as success even when Accounts is partial."""
-    if not result or result.get("status") not in {"success", "partial"}:
-        return False
-    if _requires_manual_auth(result):
-        return False
-    reason = result.get("stop_reason")
-    if reason is not None and reason not in {
-        "accounts_navigation_unavailable", "accounts_response_timeout",
-    }:
-        return False
-    if result.get("capture_stopped") and reason is None:
-        return False
-    lifecycle = result.get("sync_lifecycle")
-    return isinstance(lifecycle, dict) and all(
-        lifecycle.get(key) == value
-        for key, value in {
-            "authorization_state": "authenticated",
-            "operations_navigation_state": "reached",
-            "operations_response_state": "received",
-            "persistence_state": "saved",
-            "browser_session_state": "closed",
-        }.items()
-    )
-
-
 def _scheduled_outcome(result: dict[str, object] | None) -> bool | str:
-    if _requires_manual_auth(result):
+    classification = classify_sync_result(result)
+    if classification.browser_close_failed:
+        return "BROWSER_CLOSE_FAILED"
+    if classification.category is SyncOutcomeCategory.AUTH_ACTION_REQUIRED:
         return "AUTH_REQUIRED"
-    if _confirmed_operations_sync(result):
+    if classification.category in {SyncOutcomeCategory.SUCCESS, SyncOutcomeCategory.PARTIAL}:
         return True
-    # Retry only local browser startup failures before authorization/navigation.
-    if result and result.get("stop_reason") == "browser_error":
-        lifecycle = result.get("sync_lifecycle")
-        if (
-            result.get("last_error_stage") in {"start_playwright", "launch_firefox_context"}
-            and result.get("last_error_code") in {"browser_timeout", "browser_os_error"}
-            and isinstance(lifecycle, dict)
-            and lifecycle.get("authorization_state") == "not_checked"
-            and lifecycle.get("operations_navigation_state") == "not_started"
-        ):
-            return "RETRY_LATER"
+    if classification.category in {
+        SyncOutcomeCategory.TRANSIENT_TECHNICAL,
+        SyncOutcomeCategory.AUTH_UNCERTAIN,
+    }:
+        reason = classification.reason_code or "browser_error"
+        return f"RETRY_TRANSIENT:{reason}"
+    if classification.reason_code:
+        return f"BLOCKED:{classification.reason_code}"
     return False
 
 
 def _safe_error_message(code: object) -> str | None:
-    return _UI_ERROR_MESSAGES.get(code) if isinstance(code, str) else None
+    if not isinstance(code, str):
+        return None
+    return _UI_ERROR_MESSAGES.get(code) or format_reason_label(code)
 
 
 def _desktop_sync_prompt(_message: str) -> str:
@@ -624,6 +599,7 @@ class DesktopApplication:
                 self.scheduler.next_scheduled_sync_at.timestamp()
                 if hasattr(self, "scheduler") else None,
                 status.reason,
+                consecutive_failures=status.consecutive_failures,
             )
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             pass
@@ -1985,7 +1961,10 @@ class DesktopApplication:
                         pass
                 except (CoordinatorStateUnavailable, OSError):
                     pass
-                if failed and result and result.get("stop_reason") == "invalid_credentials":
+                classification = classify_sync_result(result, failed=failed)
+                if classification.browser_close_failed:
+                    self.scheduler.mark_browser_close_failed()
+                elif failed and result and result.get("stop_reason") == "invalid_credentials":
                     handle_authentication_outcome(
                         AuthenticationOutcome.INVALID_CREDENTIALS,
                         access=self.access,

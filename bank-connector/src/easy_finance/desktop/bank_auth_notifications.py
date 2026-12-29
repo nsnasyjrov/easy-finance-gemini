@@ -4,22 +4,13 @@ from __future__ import annotations
 
 from uuid import UUID, uuid4
 
+from easy_finance.desktop.sync_classification import (
+    ACCOUNT_PARTIAL_REASONS as _ACCOUNT_PARTIAL_REASONS,
+)
+from easy_finance.desktop.sync_classification import AUTH_REMINDER_REASONS as _REMINDER_REASONS
+
 BANK_AUTH_MESSAGE = "Требуется повторный вход в Т-Банк. Открой Easy Finance"
 REMINDER_SECONDS = 30 * 60
-# Only these stop reasons establish a bank sign-in step. The missing T-ID
-# credential is reported after the exact bank form was detected. Invalid
-# credentials are reported only for an explicit rejection by the provider.
-_REMINDER_REASONS = frozenset({
-    "session_expired",
-    "auth_required",
-    "pin_required",
-    "invalid_credentials",
-    "t_id_credential_missing",
-})
-# Timeouts, unconfirmed authorization, missing/unready forms and provider
-# errors do not establish that the bank requires a new sign-in. An additional
-# OTP/captcha challenge may require user action without requiring a new login.
-_ACCOUNT_PARTIAL_REASONS = {"accounts_navigation_unavailable", "accounts_response_timeout"}
 
 
 def bank_auth_episode_id(value: object) -> str | None:

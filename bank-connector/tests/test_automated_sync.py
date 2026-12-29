@@ -1316,10 +1316,12 @@ def test_sync_failure_categories_separate_auth_navigation_and_network() -> None:
 @pytest.mark.parametrize(
     "stop_reason",
     [
-        "authorization_timeout", "authorization_not_confirmed",
-        "additional_verification_required", "session_expired", "auth_required",
-        "pin_required", "invalid_credentials", "authentication_provider_error",
-        "quick_login_form_not_detected", "t_id_credential_missing", "t_id_form_not_ready",
+        "additional_verification_required",
+        "session_expired",
+        "auth_required",
+        "pin_required",
+        "invalid_credentials",
+        "t_id_credential_missing",
     ],
 )
 def test_desktop_auth_gate_and_scheduler_use_same_auth_failure_set(stop_reason: str) -> None:
@@ -1328,6 +1330,23 @@ def test_desktop_auth_gate_and_scheduler_use_same_auth_failure_set(stop_reason: 
     result: dict[str, object] = {"stop_reason": stop_reason}
     assert _requires_manual_auth(result) is True
     assert classify_sync_failure(result) == "authorization"
+
+
+@pytest.mark.parametrize(
+    "stop_reason",
+    [
+        "authorization_timeout",
+        "authorization_not_confirmed",
+        "quick_login_form_not_detected",
+        "t_id_form_not_ready",
+    ],
+)
+def test_uncertain_auth_outcomes_do_not_require_manual_relogin(stop_reason: str) -> None:
+    from easy_finance.desktop.app import _requires_manual_auth, _scheduled_outcome
+
+    result: dict[str, object] = {"stop_reason": stop_reason}
+    assert _requires_manual_auth(result) is False
+    assert _scheduled_outcome(result) == f"RETRY_TRANSIENT:{stop_reason}"
 
 
 @pytest.mark.parametrize("ui_delay_seconds", [0.0, 20.0, 59.0, 61.0])

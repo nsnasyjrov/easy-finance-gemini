@@ -120,7 +120,7 @@ def test_bank_failure_is_not_a_retryable_local_failure() -> None:
         },
     }
 
-    assert _scheduled_outcome(result) is False
+    assert _scheduled_outcome(result) == "BLOCKED:access_denied"
 
 
 def test_only_pre_navigation_browser_start_failure_can_retry_later() -> None:
@@ -137,9 +137,15 @@ def test_only_pre_navigation_browser_start_failure_can_retry_later() -> None:
         },
     }
 
-    assert _scheduled_outcome(result) == "RETRY_LATER"
-    assert _scheduled_outcome({**result, "last_error_stage": "operations_navigation"}) is False
-    assert _scheduled_outcome({**result, "last_error_code": "unexpected_response"}) is False
+    assert _scheduled_outcome(result) == "RETRY_TRANSIENT:browser_os_error"
+    assert (
+        _scheduled_outcome({**result, "last_error_stage": "operations_navigation"})
+        == "RETRY_TRANSIENT:browser_os_error"
+    )
+    assert (
+        _scheduled_outcome({**result, "last_error_code": "unexpected_response"})
+        == "RETRY_TRANSIENT:unexpected_response"
+    )
 
 
 def test_runtime_diagnostics_records_only_safe_lifecycle_fields(tmp_path) -> None:

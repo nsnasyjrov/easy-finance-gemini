@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from easy_finance.desktop.sync_classification import (
+    ERROR_REASON_LABELS,
+    format_reason_label,
+)
+
 _REASONS = {
     "missing_currency": "у счетов отсутствует валюта",
     "missing_or_invalid_id": "у счетов отсутствует идентификатор",
@@ -19,24 +24,12 @@ _REASONS = {
     "duplicate_operation": "конфликт идентификаторов операций",
     "other_row_error": "строки не прошли проверку",
 }
-_ERRORS = {
-    "accounts_not_captured": "ответ счетов не получен",
-    "operations_not_captured": "ответ операций не получен",
-    "accounts_response_invalid": "ответ счетов не прошёл проверку",
-    "accounts_response_timeout": "время ожидания счетов истекло",
-    "operations_response_timeout": "время ожидания операций истекло",
-    "session_expired": "требуется повторный вход",
-    "auth_required": "требуется повторный вход",
-    "authorization_not_confirmed": "вход не подтверждён",
-    "access_denied": "банк отказал в доступе",
-    "browser_timeout": "браузер не ответил вовремя",
-    "browser_target_closed": "браузер был закрыт",
-    "browser_error": "ошибка браузера",
-}
+_ERRORS = ERROR_REASON_LABELS
 
 _SCHEDULER_REASONS = {
     "sync_blocked": "предыдущий запуск заблокировал планировщик",
     "persistence_unconfirmed": "планировщик заблокирован, lifecycle не подтвердил запись SQLite",
+    "context_close_failed": "не подтверждено закрытие предыдущего экземпляра Firefox",
     "auth_required": "требуется вход в банк",
     "user_paused": "приостановлено пользователем",
     "local_access_required": "требуется локальный допуск",
@@ -52,7 +45,7 @@ def scheduler_reason(state: dict[str, object]) -> str | None:
             and state.get("last_sync_outcome") in ("success", "partial")
             and isinstance(lifecycle, dict) and lifecycle.get("persistence_state") != "saved"):
         return "persistence_unconfirmed"
-    if isinstance(reason, str) and reason in _SCHEDULER_REASONS:
+    if isinstance(reason, str) and (reason in _SCHEDULER_REASONS or reason in _ERRORS):
         return reason
     return {"blocked": "sync_blocked", "AUTH_REQUIRED": "auth_required",
             "paused": "user_paused"}.get(str(state.get("scheduler_state")))
@@ -60,12 +53,14 @@ def scheduler_reason(state: dict[str, object]) -> str | None:
 
 def scheduler_explanation(state: dict[str, object]) -> str | None:
     reason = scheduler_reason(state)
-    return _SCHEDULER_REASONS.get(reason) if reason else None
+    if not reason:
+        return None
+    return _SCHEDULER_REASONS.get(reason) or format_reason_label(reason)
 
 
 def scheduled_time_available(state: dict[str, object], *, mode: str, paused: bool) -> bool:
     return (not paused and mode in {"scheduled", "hybrid"}
-            and state.get("scheduler_state") in {"waiting", "idle"})
+            and state.get("scheduler_state") in {"waiting", "idle", "degraded"})
 
 
 def sync_summary_data(result: dict[str, object] | None) -> dict[str, object]:
@@ -115,9 +110,17 @@ def sync_notice(result: object) -> str:
     partial = data["status"] == "partial"
     lines = ["⚠️ Синхронизация частичная" if partial else "⚠️ Синхронизация не завершена"]
     if "persistence_state" in data:
-        lines.append("Запись SQLite · " + (
-            "подтверждена" if data["persistence_state"] == "saved" else "не подтверждена"
-        ))
+        bank_received = (
+            data.get("accounts_response_received") is True
+            or data.get("operations_response_received") is True
+        )
+        if data["persistence_state"] == "saved":
+            persistence_label = (
+                "подтверждена" if bank_received else "сохранена запись о сбое"
+            )
+        else:
+            persistence_label = "не подтверждена"
+        lines.append(f"Запись SQLite · {persistence_label}")
     for label, key, received, complete, response in (
         (
             "Операции",
@@ -222,7 +225,11 @@ def telegram_sync_notice(outcome: str, result: dict[str, object] | None) -> str:
                     reason, count_reason = next(iter(reasons.items()))
                     line += f" · {_REASONS[reason]} · {count_reason}"
             lines.append(line)
-    if outcome != "success" and len(lines) == 1:
+    if outcome == "failed":
+        code = data.get("last_error_code")
+        if isinstance(code, str) and code in _ERRORS:
+            lines.append(f"Причина · {_ERRORS[code]}")
+    elif outcome != "success" and len(lines) == 1:
         code = data.get("last_error_code")
         if isinstance(code, str) and code in _ERRORS:
             lines.append(f"Причина · {_ERRORS[code]}")
