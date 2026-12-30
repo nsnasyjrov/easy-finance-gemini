@@ -1369,3 +1369,341 @@ def test_33_desktop_init_succeeds_with_persisted_auth_required_degraded_and_barr
             )
         finally:
             app.scheduler.close()
+
+
+def test_34_r5_validation_error_category_persisted_with_strict_allowlist(
+    tmp_path: Path,
+) -> None:
+    import json
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from easy_finance.services.tbank_capture import OPERATIONS_PATH, TBankCapture
+    from easy_finance.storage.acquisition_journal import AcquisitionJournal
+    from easy_finance.storage.repository import SQLiteRepository
+    from easy_finance.storage.sync import persist_capture
+
+    # 1. Capture invalid operations payload shape -> validator rejects & saves no rows.
+    capture = TBankCapture()
+    capture.sync_lifecycle.authorization_state = "authenticated"
+    capture.sync_lifecycle.browser_session_state = "closed"
+    raw_body = json.dumps({"hasMore": False, "payload": {"unexpected": 1}}).encode("utf-8")
+    capture.on_response(
+        SimpleNamespace(
+            request=SimpleNamespace(method="GET"),
+            url=f"https://www.tbank.ru{OPERATIONS_PATH}",
+            status=200,
+            headers={"content-type": "application/json"},
+            body=lambda: raw_body,
+        )
+    )
+    assert capture.stopped is True
+    assert capture._stop_message == "invalid_response"
+    assert capture.operations_status.status == "failed"
+    assert capture.operation_response_diagnostics is not None
+    assert (
+        capture.operation_response_diagnostics.validation_error_category
+        == "payload_not_array"
+    )
+
+    repo = SQLiteRepository(tmp_path / "finance.sqlite3")
+    saved = persist_capture(repo, capture, component="desktop")
+    assert repo.count_transactions() == 0
+    assert saved["validation_diagnostics"] == {"operations": "payload_not_array"}
+
+    # Check acquisition.jsonl recorded the safe allowlisted category.
+    acq_lines = (tmp_path / "logs" / "acquisition.jsonl").read_text(encoding="utf-8").splitlines()
+    ops_entry = next(
+        json.loads(line) for line in acq_lines if json.loads(line).get("dataset") == "operations"
+    )
+    assert ops_entry["validation_error_category"] == "payload_not_array"
+
+    # Check coordinator persists last_sync_validation_diagnostics and records journal event.
+    coordinator = LocalSyncCoordinator(tmp_path / "desktop-sync-state.json", cooldown_seconds=1)
+    coordinator.finish_manual_refresh({**saved, "stop_reason": "invalid_response"}, failed=True)
+    state = coordinator.status(last_sync_at=None)
+    assert state["last_sync_validation_diagnostics"] == {"operations": "payload_not_array"}
+    events = coordinator.activity_events(limit=10)
+    assert any(
+        ev["event_type"] == "sync_validation_diagnostic"
+        and ev["reason"] == "validation_payload_not_array"
+        for ev in events
+    )
+
+    # Also verify cross-response conflicting duplicate operation stops with its category.
+    dup_capture = TBankCapture()
+    for idx, amount in enumerate((100.0, 250.0)):
+        body = json.dumps({
+            "hasMore": idx == 0,
+            "payload": [{
+                "id": "op-dup-1",
+                "operationId": "op-dup-1",
+                "accountId": "acc-1",
+                "operationDate": "2026-12-30T14:22:00+03:00",
+                "amount": {"amount": amount, "currency": "RUB"},
+                "direction": "OUT",
+                "status": "COMPLETED",
+                "description": f"Shop {idx}",
+            }],
+        }).encode("utf-8")
+        dup_capture.on_response(
+            SimpleNamespace(
+                request=SimpleNamespace(method="GET"),
+                url=f"https://www.tbank.ru{OPERATIONS_PATH}",
+                status=200,
+                headers={"content-type": "application/json"},
+                body=lambda b=body: b,
+            )
+        )
+    assert dup_capture.stopped is True
+    assert dup_capture._stop_message == "invalid_response"
+    assert dup_capture.operation_response_diagnostics is not None
+    assert (
+        dup_capture.operation_response_diagnostics.validation_error_category
+        == "conflicting_duplicate_operation"
+    )
+
+    # 2. Arbitrary / non-allowlisted strings are strictly dropped.
+    journal = AcquisitionJournal(tmp_path / "logs-strict")
+    assert journal.record(
+        run_id=uuid4(),
+        component="desktop",
+        dataset="operations",
+        received_at=None,
+        build_id="easy-finance-0123456789abcdef",
+        status="failed",
+        shapes=None,
+        rows_received=0,
+        rows_parsed=0,
+        rows_rejected=0,
+        rejections={},
+        persistence="saved",
+        validation_error_category="secret_unallowlisted_error_text",
+    )
+    strict_entry = json.loads(
+        (tmp_path / "logs-strict" / "acquisition.jsonl").read_text(encoding="utf-8").splitlines()[0]
+    )
+    assert strict_entry["validation_error_category"] is None
+    coordinator.finish_manual_refresh(
+        {"validation_diagnostics": {"operations": "secret_unallowlisted_error_text"}},
+        failed=True,
+    )
+    assert coordinator.status(last_sync_at=None)["last_sync_validation_diagnostics"] == {}
+
+
+def test_35_r5_bank_auth_episode_closes_after_restart_on_confirmed_auth_with_invalid_response(
+    tmp_path: Path,
+) -> None:
+    state_path = tmp_path / "desktop-sync-state.json"
+    coord_before_restart = LocalSyncCoordinator(state_path, cooldown_seconds=1)
+    coord_before_restart.finish_manual_refresh({"stop_reason": "session_expired"}, failed=True)
+    stale_episode = coord_before_restart.status(last_sync_at=None)["bank_auth_episode"]
+    assert isinstance(stale_episode, str) and stale_episode
+
+    # Simulate Desktop restart with the stale bank_auth_episode still persisted.
+    coord_after_restart = LocalSyncCoordinator(state_path, cooldown_seconds=1)
+    assert coord_after_restart.status(last_sync_at=None)["bank_auth_episode"] == stale_episode
+    policy = AuthNotificationPolicy()
+    assert policy.due(stale_episode, now=0.0, telegram_available=True) == (True, True)
+
+    # Confirmed bank authorization + fresh Accounts response followed by invalid_response
+    # on Operations must close the stale sign-in episode.
+    confirmed_auth_invalid_ops = _confirmed_auth_data_failure(
+        stop_reason="invalid_response",
+        error_code="invalid_response",
+        error_stage="accounts_navigation",
+    )
+    confirmed_auth_invalid_ops["accounts"] = 10
+    confirmed_auth_invalid_ops["accounts_received_this_sync"] = 15
+    coord_after_restart.finish_manual_refresh(confirmed_auth_invalid_ops, failed=True)
+    assert coord_after_restart.status(last_sync_at=None)["bank_auth_episode"] is None
+    assert policy.due(None, now=1800.0, telegram_available=True) == (False, False)
+
+    # Subsequent real authorization failure takes priority and opens a new episode.
+    reauth_after_confirmed = _confirmed_auth_data_failure(
+        stop_reason="session_expired",
+        error_code="session_expired",
+        error_stage="operations_navigation",
+    )
+    reauth_after_confirmed["accounts"] = 10
+    coord_after_restart.finish_manual_refresh(reauth_after_confirmed, failed=True)
+    new_episode = coord_after_restart.status(last_sync_at=None)["bank_auth_episode"]
+    assert isinstance(new_episode, str) and new_episode != stale_episode
+
+
+def test_36_r5_existing_session_only_passive_redirect_wait_and_transient_url_handling(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.auth.policy import AuthorizationPolicy, AuthorizationSource
+    from easy_finance.services.automated_sync import run_automated_sync_flow
+    from easy_finance.services.tbank_capture import TBankCapture
+
+    cred_calls = [0]
+
+    class _ForbiddenProvider:
+        failure_code = None
+
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def authenticate(self, _page: object) -> object:
+            cred_calls[0] += 1
+            raise AssertionError("EXISTING_SESSION_ONLY must never invoke credentials")
+
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.CredentialManagerTIdProvider",
+        _ForbiddenProvider,
+    )
+
+    class _RedirectingLoginPage:
+        def __init__(self, *, redirect_after: int | None, pin: bool = False, check: bool = False):
+            self.url = "https://www.tbank.ru/auth/login/"
+            self.redirect_after = redirect_after
+            self.pin = pin
+            self.check = check
+            self.waits = 0
+            self.signed_in = False
+
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            self.waits += 1
+            if self.redirect_after is not None and self.waits >= self.redirect_after:
+                self.signed_in = True
+                self.url = "https://www.tbank.ru/"
+
+        def locator(self, selector: str) -> object:
+            lowered = selector.casefold()
+            if self.check and ("captcha" in lowered or "one-time-code" in lowered):
+                return SimpleNamespace(
+                    count=lambda: 1,
+                    nth=lambda _i: SimpleNamespace(is_visible=lambda: True),
+                )
+            if self.pin and ("pin" in lowered or "пин" in lowered):
+                return SimpleNamespace(
+                    count=lambda: 1,
+                    nth=lambda _i: SimpleNamespace(is_visible=lambda: True),
+                )
+            return SimpleNamespace(
+                count=lambda: 0,
+                nth=lambda _i: SimpleNamespace(is_visible=lambda: False),
+            )
+
+        def get_by_role(self, _role: str, **_kw: object) -> object:
+            return SimpleNamespace(
+                count=lambda: 1 if self.signed_in else 0,
+                nth=lambda _i: SimpleNamespace(
+                    is_visible=lambda: self.signed_in,
+                    get_attribute=lambda _a: None,
+                    click=lambda **_k: None,
+                ),
+            )
+
+        def goto(self, _url: str, **_kw: object) -> None:
+            pass
+
+    # (a) Delayed JS redirect from /auth/login/ to active_session succeeds passively.
+    capture_ok = TBankCapture()
+    page_ok = _RedirectingLoginPage(redirect_after=3)
+    run_automated_sync_flow(
+        page_ok,
+        capture_ok,
+        prior_profile=True,
+        prompt=lambda _m: "",
+        on_stage=lambda _m: None,
+        authorization_policy=AuthorizationPolicy.EXISTING_SESSION_ONLY,
+        authorization_source=AuthorizationSource.SCHEDULED,
+        dataset_timeout_seconds=0.01,
+        poll_interval_ms=10,
+    )
+    assert cred_calls[0] == 0
+    assert page_ok.waits >= 3
+    assert capture_ok.sync_lifecycle.authorization_state == "authenticated"
+    assert capture_ok._stop_message != "auth_required"
+
+    # (b) Transient www.tbank.ru/auth/login/ without redirect or explicit form -> uncertain,
+    # NOT confirmed auth_required.
+    capture_transient = TBankCapture()
+    page_transient = _RedirectingLoginPage(redirect_after=None)
+    run_automated_sync_flow(
+        page_transient,
+        capture_transient,
+        prior_profile=True,
+        prompt=lambda _m: "",
+        on_stage=lambda _m: None,
+        authorization_policy=AuthorizationPolicy.EXISTING_SESSION_ONLY,
+        authorization_source=AuthorizationSource.SCHEDULED,
+        auth_timeout_seconds=0.05,
+        poll_interval_ms=10,
+    )
+    assert cred_calls[0] == 0
+    assert capture_transient.stopped is True
+    assert capture_transient._stop_message == "authorization_not_confirmed"
+    assert classify_sync_result(capture_transient.summary()).category is (
+        SyncOutcomeCategory.AUTH_UNCERTAIN
+    )
+
+    # (c) Confirmed bank check (ADDITIONAL_CHECK) still stops with AUTH_REQUIRED.
+    capture_check = TBankCapture()
+    page_check = _RedirectingLoginPage(redirect_after=None, check=True)
+    run_automated_sync_flow(
+        page_check,
+        capture_check,
+        prior_profile=True,
+        prompt=lambda _m: "",
+        on_stage=lambda _m: None,
+        authorization_policy=AuthorizationPolicy.EXISTING_SESSION_ONLY,
+        authorization_source=AuthorizationSource.SCHEDULED,
+        auth_timeout_seconds=0.05,
+        poll_interval_ms=10,
+    )
+    assert cred_calls[0] == 0
+    assert capture_check.stopped is True
+    assert capture_check._stop_message == "additional_verification_required"
+    assert _scheduled_outcome(capture_check.summary()) == "AUTH_REQUIRED"
+
+
+def test_37_r5_quick_access_timeout_preserves_quick_login_form_not_detected(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.auth.policy import AuthorizationPolicy, AuthorizationSource
+    from easy_finance.services.automated_sync import run_automated_sync_flow
+    from easy_finance.services.tbank_capture import TBankCapture
+
+    class _NoFormLoginPage:
+        url = "https://www.tbank.ru/auth/login/"
+
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            pass
+
+        def locator(self, _selector: str) -> object:
+            return SimpleNamespace(count=lambda: 0)
+
+        def get_by_role(self, _role: str, **_kw: object) -> object:
+            return SimpleNamespace(count=lambda: 0)
+
+    capture = TBankCapture()
+    run_automated_sync_flow(
+        _NoFormLoginPage(),
+        capture,
+        prior_profile=True,
+        prompt=lambda _m: "",
+        on_stage=lambda _m: None,
+        authorization_policy=AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+        authorization_source=AuthorizationSource.SCHEDULED,
+        auth_timeout_seconds=0.02,
+        poll_interval_ms=5,
+    )
+    assert capture.stopped is True
+    assert capture._stop_message == "quick_login_form_not_detected"
+    summary = capture.summary()
+    assert classify_sync_result(summary).category is SyncOutcomeCategory.AUTH_UNCERTAIN
+    assert _scheduled_outcome(summary) == "RETRY_TRANSIENT:quick_login_form_not_detected"

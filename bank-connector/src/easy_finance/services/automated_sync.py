@@ -86,6 +86,7 @@ _AUTH_DIAGNOSTIC_REASONS = {
     "authorization_policy_not_applicable",
 }
 _QUICK_ACCESS_FORM_WAIT_SECONDS = 60.0
+_EXISTING_SESSION_REDIRECT_WAIT_SECONDS = 8.0
 _UI_NAVIGATION_TIMEOUT_SECONDS = 120.0
 _DATASET_TIMEOUT_SECONDS = 120.0
 
@@ -270,6 +271,19 @@ def _t_id_form_page(
     ):
         return current, active, False
     return current, False, current.locator(_T_ID_QUICK_LOGIN_SELECTOR).count() == 4
+
+
+def _is_transient_login_url(page: Any) -> bool:
+    """True when the page is still on www.tbank.ru/auth/login without an explicit auth control."""
+    parsed = urlsplit(page.url)
+    host = (parsed.hostname or "").casefold()
+    path = parsed.path.casefold().rstrip("/") or "/"
+    return (
+        host == "www.tbank.ru"
+        and any(path == candidate or path.startswith(candidate + "/") for candidate in _AUTH_PATHS)
+        and not _visible_count(page, _PIN_SELECTOR)
+        and not _visible_count(page, _ADDITIONAL_CHECK_SELECTOR)
+    )
 
 
 def authorization_state(page: Any, *, prior_profile: bool) -> AuthorizationState:
@@ -732,30 +746,56 @@ def run_automated_sync_flow(
     if authenticated:
         capture.sync_lifecycle.authorization_state = "authenticated"
         capture.sync_lifecycle.authorization_at = datetime.now(UTC)
-    if (
-        authorization_policy is AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS
-        and quick_access_allowed
-        and not authenticated
+    stabilization_stop_reason: str | None = None
+    can_stabilize_login = (
+        not authenticated
         and not t_id_form
         and initial_form == "login"
         and initial_host in {"www.tbank.ru", "id.tbank.ru", "id.tbank-online.com"}
-    ):
-        # A bank login document can be visible before its redirect to T-ID starts.
-        # Stabilize that known login UI for a short bounded interval, without
-        # navigating, reading page content, or invoking credentials. Entry remains
-        # gated by _t_id_form_page's exact HTTPS origin and four visible controls.
+        and (
+            (
+                authorization_policy is AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS
+                and quick_access_allowed
+            )
+            or authorization_policy is AuthorizationPolicy.EXISTING_SESSION_ONLY
+        )
+    )
+    if can_stabilize_login:
+        # A bank login document can be visible before its JS redirect to an active
+        # session or T-ID completes. Passively wait for a bounded interval without
+        # navigating, reading page text, or invoking credentials.
         record_auth_diagnostic(
             "authorization_wait_started", state=initial_state, form=initial_form
         )
         observed_state = initial_state
         observed_form = initial_form
         wait_outcome = "timeout"
-        wait_reason: str | None = "quick_login_form_not_detected"
-        deadline = time.monotonic() + min(
-            _QUICK_ACCESS_FORM_WAIT_SECONDS, max(0, auth_timeout_seconds)
+        is_existing_only = authorization_policy is AuthorizationPolicy.EXISTING_SESSION_ONLY
+        wait_reason: str | None = (
+            "authorization_not_confirmed" if is_existing_only else "quick_login_form_not_detected"
         )
-        while time.monotonic() < deadline and not capture.stopped:
-            t_id_page.wait_for_timeout(max(1, min(poll_interval_ms, 100)))
+        max_wait = (
+            _EXISTING_SESSION_REDIRECT_WAIT_SECONDS
+            if is_existing_only
+            else _QUICK_ACCESS_FORM_WAIT_SECONDS
+        )
+        wait_seconds = min(max_wait, max(0.0, auth_timeout_seconds))
+        step_ms = max(1, min(poll_interval_ms, 100))
+        deadline = time.monotonic() + wait_seconds
+        max_steps = (
+            max(1, int((wait_seconds * 1000) // step_ms))
+            if is_existing_only and wait_seconds > 0
+            else None
+        )
+        steps = 0
+        while (
+            wait_seconds > 0
+            and time.monotonic() < deadline
+            and not capture.stopped
+            and (max_steps is None or steps < max_steps)
+        ):
+            steps += 1
+            t_id_page.wait_for_timeout(step_ms)
             t_id_page, active_after_redirect, t_id_form = _t_id_form_page(
                 t_id_page, context, prior_profile=prior_profile
             )
@@ -775,8 +815,12 @@ def run_automated_sync_flow(
                 wait_reason = None
                 break
             if t_id_form:
-                wait_outcome = "stabilized"
-                wait_reason = None
+                if is_existing_only:
+                    wait_outcome = "auth_required"
+                    wait_reason = "pin_required"
+                else:
+                    wait_outcome = "stabilized"
+                    wait_reason = None
                 break
             if current_state in {
                 AuthorizationState.ADDITIONAL_CHECK, AuthorizationState.PIN_REQUIRED,
@@ -794,6 +838,12 @@ def run_automated_sync_flow(
         page = t_id_page
         if not authenticated and not t_id_form and wait_reason == "quick_login_form_not_detected":
             capture.browser_diagnostic["exception_category"] = wait_reason
+            stabilization_stop_reason = wait_reason
+        elif not authenticated and is_existing_only:
+            if wait_outcome == "auth_required" and wait_reason is not None:
+                stabilization_stop_reason = wait_reason
+            elif wait_outcome == "timeout" and _is_transient_login_url(page):
+                stabilization_stop_reason = "authorization_not_confirmed"
     pin_provider = CredentialManagerTIdProvider(context=context)
     pin_attempted = False
 
@@ -921,10 +971,19 @@ def run_automated_sync_flow(
         if state is not AuthorizationState.ACTIVE:
             capture.sync_lifecycle.authorization_state = state.value
             capture.sync_lifecycle.authorization_at = datetime.now(UTC)
-            capture._stop(_authorization_stop_reason(state))
+            reason = (
+                stabilization_stop_reason
+                if stabilization_stop_reason is not None
+                else (
+                    "authorization_not_confirmed"
+                    if _is_transient_login_url(page)
+                    else _authorization_stop_reason(state)
+                )
+            )
+            capture._stop(reason)
             record_auth_diagnostic(
                 "authorization_missing", state=state, outcome="auth_required",
-                reason=_authorization_stop_reason(state),
+                reason=reason,
             )
             record_auth_diagnostic("check_finished", state=state, outcome="auth_required")
             on_stage("Sync stopped before reading data; existing authorization was unavailable.")
@@ -935,7 +994,16 @@ def run_automated_sync_flow(
             state = authorization_state(page, prior_profile=prior_profile)
             capture.sync_lifecycle.authorization_state = state.value
             capture.sync_lifecycle.authorization_at = datetime.now(UTC)
-            reason = _authorization_stop_reason(state) or "auth_required"
+            reason = (
+                stabilization_stop_reason
+                if stabilization_stop_reason == "quick_login_form_not_detected"
+                and state not in {
+                    AuthorizationState.PIN_REQUIRED,
+                    AuthorizationState.ADDITIONAL_CHECK,
+                    AuthorizationState.EXPIRED,
+                }
+                else (_authorization_stop_reason(state) or "auth_required")
+            )
             capture._stop(reason)
             record_auth_diagnostic(
                 "authorization_missing", state=state, outcome="auth_required",

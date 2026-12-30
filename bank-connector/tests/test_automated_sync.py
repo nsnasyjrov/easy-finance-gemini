@@ -768,6 +768,7 @@ def test_bank_refusal_stops_after_read_only_operations_capture() -> None:
 def test_existing_session_only_stops_on_auth_state_without_prompt_or_navigation() -> None:
     capture = TBankCapture()
     page = FakePage(capture, signed_in=False)
+    page.url = "https://id.tbank.ru/auth/step"
     prompts: list[str] = []
     run_automated_sync_flow(
         page,
@@ -1067,7 +1068,7 @@ def test_bank_supported_policy_fails_closed_when_login_ui_never_stabilizes(
 
     assert calls == []
     assert capture.stopped is True
-    assert capture._stop_message == "auth_required"
+    assert capture._stop_message == "quick_login_form_not_detected"
     assert page.visited == []
     finished = next(
         event for event in capture.summary()["authorization_diagnostics"]

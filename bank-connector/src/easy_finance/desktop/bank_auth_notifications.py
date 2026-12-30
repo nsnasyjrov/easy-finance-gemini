@@ -7,10 +7,22 @@ from uuid import UUID, uuid4
 from easy_finance.desktop.sync_classification import (
     ACCOUNT_PARTIAL_REASONS as _ACCOUNT_PARTIAL_REASONS,
 )
-from easy_finance.desktop.sync_classification import AUTH_REMINDER_REASONS as _REMINDER_REASONS
+from easy_finance.desktop.sync_classification import (
+    AUTH_REMINDER_REASONS as _REMINDER_REASONS,
+)
+from easy_finance.desktop.sync_classification import (
+    CONFIRMED_AUTH_ACTION_REASONS,
+    CRITICAL_CODES,
+    UNCERTAIN_AUTH_REASONS,
+    credential_entry_confirmed,
+)
 
 BANK_AUTH_MESSAGE = "Требуется повторный вход в Т-Банк. Открой Easy Finance"
 REMINDER_SECONDS = 30 * 60
+_DATA_PROCESSING_REASONS = frozenset({
+    "invalid_response",
+    "operations_response_timeout",
+})
 
 
 def bank_auth_episode_id(value: object) -> str | None:
@@ -33,22 +45,46 @@ def update_bank_auth_episode(
         if bank_auth_episode_id(state.get("bank_auth_episode")) is None:
             state["bank_auth_episode"] = str(uuid4())
         return
-    status = result.get("status")
-    account_partial = isinstance(reason, str) and reason in _ACCOUNT_PARTIAL_REASONS
-    if (
-        status not in ("success", "partial")
-        or (failed and not (status == "partial" and account_partial))
-        or (reason is not None and not account_partial)
+    if reason is not None and not isinstance(reason, str):
+        return
+    if isinstance(reason, str) and (
+        reason in CONFIRMED_AUTH_ACTION_REASONS
+        or reason in UNCERTAIN_AUTH_REASONS
+        or reason in CRITICAL_CODES
+        or reason == "browser_error"
     ):
         return
+    status = result.get("status")
+    if status not in ("success", "partial"):
+        return
     lifecycle = result.get("sync_lifecycle")
-    if not isinstance(lifecycle, dict) or any(
-        lifecycle.get(key) != expected
-        for key, expected in {
-            "authorization_state": "authenticated",
-            "operations_response_state": "received",
-            "persistence_state": "saved",
-        }.items()
+    if (
+        not isinstance(lifecycle, dict)
+        or lifecycle.get("authorization_state") != "authenticated"
+        or lifecycle.get("persistence_state") != "saved"
+        or not credential_entry_confirmed(result)
+    ):
+        return
+
+    # Path 1: confirmed authorization + fresh bank Accounts response followed by
+    # a non-authorization data processing failure (e.g. invalid_response on Operations).
+    if isinstance(reason, str) and reason in _DATA_PROCESSING_REASONS:
+        accounts = result.get("accounts")
+        if (
+            result.get("accounts_response_received") is True
+            and isinstance(accounts, int)
+            and not isinstance(accounts, bool)
+            and accounts > 0
+        ):
+            state["bank_auth_episode"] = None
+        return
+
+    # Path 2: standard confirmed Operations recovery.
+    account_partial = isinstance(reason, str) and reason in _ACCOUNT_PARTIAL_REASONS
+    if (
+        (failed and not (status == "partial" and account_partial))
+        or (reason is not None and not account_partial)
+        or lifecycle.get("operations_response_state") != "received"
     ):
         return
     saved = result.get("operations")

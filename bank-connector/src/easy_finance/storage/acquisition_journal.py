@@ -34,6 +34,32 @@ _REJECTIONS = {
     "invalid_count_field", "invalid_operation_row", "conflicting_duplicate_operation",
 }
 _STATUSES = {"success", "partial", "failed", "not_captured", "session_expired", "access_denied"}
+SAFE_VALIDATION_ERROR_CATEGORIES = frozenset({
+    "response_size_limit",
+    "invalid_json",
+    "unexpected_root_shape",
+    "ambiguous_field",
+    "invalid_money_field",
+    "invalid_date_field",
+    "invalid_count_field",
+    "invalid_string_field",
+    "payload_not_array",
+    "duplicate_account_id",
+    "invalid_account_identifier",
+    "invalid_category_info",
+    "invalid_brand",
+    "conflicting_duplicate_operation",
+    "invalid_content_length",
+    "unexpected_content_type",
+    "unexpected_http_status",
+    "http_401_session_expired",
+    "http_403_access_denied",
+    "session_expired",
+    "access_denied",
+    "additional_verification_required",
+    "model_validation_error",
+    "response_processing_error",
+})
 
 
 def safe_shapes(value: object, dataset: str) -> dict[str, str]:
@@ -172,6 +198,7 @@ class AcquisitionJournal:
         shapes: object, rows_received: int, rows_parsed: int,
         rows_rejected: int, rejections: dict[str, int],
         persistence: str, identity_conflicts: int = 0,
+        validation_error_category: str | None = None,
     ) -> bool:
         if dataset not in {"accounts", "operations"}:
             return False
@@ -179,6 +206,12 @@ class AcquisitionJournal:
         fingerprint = (
             hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
             if fields else None
+        )
+        safe_validation_category = (
+            validation_error_category
+            if isinstance(validation_error_category, str)
+            and validation_error_category in SAFE_VALIDATION_ERROR_CATEGORIES
+            else None
         )
         event = {
             "timestamp": datetime.now(UTC).isoformat(),
@@ -197,6 +230,7 @@ class AcquisitionJournal:
             "rows_parsed": _count(rows_parsed),
             "rows_rejected": _count(rows_rejected),
             "identity_conflicts": _count(identity_conflicts),
+            "validation_error_category": safe_validation_category,
             "rejections": {
                 key: _count(value) for key, value in rejections.items() if key in _REJECTIONS
             },

@@ -12,7 +12,10 @@ from easy_finance.auth.browser_diagnostics import safe_browser_diagnostic
 from easy_finance.build_info import get_build_info
 from easy_finance.models import Direction
 from easy_finance.services.tbank_capture import TBankCapture, _safe_operation_description
-from easy_finance.storage.acquisition_journal import AcquisitionJournal
+from easy_finance.storage.acquisition_journal import (
+    SAFE_VALIDATION_ERROR_CATEGORIES,
+    AcquisitionJournal,
+)
 from easy_finance.storage.repository import SQLiteRepository
 
 _ERROR_MESSAGES = {
@@ -160,6 +163,9 @@ def _record_acquisition(
                 rows_received=received, rows_parsed=parsed, rows_rejected=rejected,
                 rejections=reasons, persistence=persistence,
                 identity_conflicts=conflicts if dataset == "operations" else 0,
+                validation_error_category=(
+                    diagnostic.validation_error_category if diagnostic else None
+                ),
             )
     except Exception:
         # Do not log exception text: paths and external data may be sensitive.
@@ -387,6 +393,16 @@ def persist_capture(
         "priority_currency_candidates": dict(capture.priority_currency_candidates),
         "operation_rejection_counts": _safe_rejection_counts(capture.operation_rejection_counts),
         "browser_diagnostic": safe_browser_diagnostic(capture.browser_diagnostic),
+        "validation_diagnostics": {
+            dataset: category
+            for dataset, diagnostic in (
+                ("accounts", capture.account_response_diagnostics),
+                ("operations", capture.operation_response_diagnostics),
+            )
+            if diagnostic is not None
+            and isinstance((category := diagnostic.validation_error_category), str)
+            and category in SAFE_VALIDATION_ERROR_CATEGORIES
+        },
         "sync_lifecycle": capture.sync_lifecycle.as_dict(),
         "stage_events": list(capture.stage_events),
         "runtime_build": {

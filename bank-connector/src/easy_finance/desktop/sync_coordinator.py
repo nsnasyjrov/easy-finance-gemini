@@ -32,6 +32,7 @@ from easy_finance.desktop.sync_classification import (
     classify_sync_result,
 )
 from easy_finance.desktop.sync_summary import sync_summary_data, telegram_summary_data
+from easy_finance.storage.acquisition_journal import SAFE_VALIDATION_ERROR_CATEGORIES
 
 DEFAULT_TTL_SECONDS = 300
 DEFAULT_REQUEST_COOLDOWN_SECONDS = 300
@@ -106,6 +107,17 @@ _AUTH_DIAGNOSTIC_VALUES = {
     },
 }
 _SAFE_PERFORMANCE_KEYS = {"data_normalization", "sqlite_transaction"}
+
+
+def _safe_validation_diagnostics(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: category
+        for key in ("accounts", "operations")
+        if isinstance((category := value.get(key)), str)
+        and category in SAFE_VALIDATION_ERROR_CATEGORIES
+    }
 
 
 def _safe_browser_runtime(value: object) -> dict[str, str]:
@@ -1011,6 +1023,9 @@ class LocalSyncCoordinator:
                 "last_sync_browser_diagnostic": safe_browser_diagnostic(
                     result.get("browser_diagnostic") if result else None
                 ),
+                "last_sync_validation_diagnostics": _safe_validation_diagnostics(
+                    result.get("validation_diagnostics") if result else None
+                ),
                 "last_sync_lifecycle": _safe_sync_lifecycle(
                     result.get("sync_lifecycle") if result else None
                 ),
@@ -1130,6 +1145,15 @@ class LocalSyncCoordinator:
                 "sync_browser_diagnostic", str(source), "failed", run_id=run_id,
                 reason=f"navigation_{navigation_error}",
             )
+        validation_diagnostics = _safe_validation_diagnostics(
+            result.get("validation_diagnostics") if result else None
+        )
+        ops_validation_error = validation_diagnostics.get("operations")
+        if ops_validation_error:
+            self._record_activity(
+                "sync_validation_diagnostic", str(source), "failed", run_id=run_id,
+                reason=f"validation_{ops_validation_error}",
+            )
         counts = result.get("account_rejection_counts") if result else None
         if isinstance(counts, dict) and type(counts.get("missing_currency")) is int:
             if counts["missing_currency"] > 0:
@@ -1226,6 +1250,7 @@ def _empty_state() -> dict[str, object]:
         "last_sync_peak_process_count": None,
         "last_sync_browser_runtime": {},
         "last_sync_browser_diagnostic": {},
+        "last_sync_validation_diagnostics": {},
         "last_sync_lifecycle": {},
         "last_sync_stage_events": [],
         "last_sync_authorization_diagnostics": [],

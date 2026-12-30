@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from easy_finance.auth.browser_diagnostics import NAVIGATION_CATEGORIES
+from easy_finance.storage.acquisition_journal import SAFE_VALIDATION_ERROR_CATEGORIES
 
 _EVENT_TYPES = {
     "mcp_region_blocked", "mcp_connection_checked",
@@ -23,7 +24,7 @@ _EVENT_TYPES = {
     "telegram_notification_sent", "telegram_notification_failed",
     "telegram_sync_notification",
     "telegram_balance_data_incomplete",
-    "sync_browser_diagnostic", "browser_barrier_cleared",
+    "sync_browser_diagnostic", "sync_validation_diagnostic", "browser_barrier_cleared",
     "telegram_started", "telegram_connected", "telegram_retry", "telegram_stopped",
     "telegram_failed", "telegram_owner_denied", "telegram_pairing_requested",
     "telegram_pairing_accepted", "telegram_pairing_rejected",
@@ -68,6 +69,7 @@ _REASONS = {
     "priority_account_not_found", "priority_account_ambiguous", "priority_account_binding_invalid",
 }
 _REASONS.update(f"navigation_{category}" for category in NAVIGATION_CATEGORIES)
+_REASONS.update(f"validation_{category}" for category in SAFE_VALIDATION_ERROR_CATEGORIES)
 DEFAULT_RETENTION_SECONDS = 30 * 24 * 60 * 60
 DEFAULT_MAX_BYTES = 20 * 1024 * 1024
 _WRITE_LOCK = threading.Lock()
