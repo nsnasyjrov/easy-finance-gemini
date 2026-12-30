@@ -1707,3 +1707,148 @@ def test_37_r5_quick_access_timeout_preserves_quick_login_form_not_detected(
     summary = capture.summary()
     assert classify_sync_result(summary).category is SyncOutcomeCategory.AUTH_UNCERTAIN
     assert _scheduled_outcome(summary) == "RETRY_TRANSIENT:quick_login_form_not_detected"
+
+
+def test_38_r5_existing_session_only_final_confirmed_state_overrides_wait_timeout(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.auth.policy import AuthorizationPolicy, AuthorizationSource
+    from easy_finance.services import automated_sync
+    from easy_finance.services.automated_sync import (
+        AuthorizationState,
+        run_automated_sync_flow,
+    )
+    from easy_finance.services.tbank_capture import TBankCapture
+
+    cred_calls = [0]
+
+    class _ForbiddenProvider:
+        failure_code = None
+
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def authenticate(self, _page: object) -> object:
+            cred_calls[0] += 1
+            raise AssertionError("EXISTING_SESSION_ONLY must never invoke credentials")
+
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.CredentialManagerTIdProvider",
+        _ForbiddenProvider,
+    )
+
+    class _LateCheckPage:
+        def __init__(self, *, late_state: AuthorizationState) -> None:
+            self.url = "https://www.tbank.ru/auth/login/"
+            self.late_state = late_state
+            self.post_wait_active = False
+
+        def is_closed(self) -> bool:
+            return False
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            pass
+
+        def locator(self, selector: str) -> object:
+            lowered = selector.casefold()
+            if self.post_wait_active:
+                if (
+                    self.late_state is AuthorizationState.ADDITIONAL_CHECK
+                    and ("captcha" in lowered or "one-time-code" in lowered)
+                ):
+                    return SimpleNamespace(
+                        count=lambda: 1,
+                        nth=lambda _i: SimpleNamespace(is_visible=lambda: True),
+                    )
+                if (
+                    self.late_state is AuthorizationState.PIN_REQUIRED
+                    and ("pin" in lowered or "пин" in lowered)
+                ):
+                    return SimpleNamespace(
+                        count=lambda: 1,
+                        nth=lambda _i: SimpleNamespace(is_visible=lambda: True),
+                    )
+            return SimpleNamespace(
+                count=lambda: 0,
+                nth=lambda _i: SimpleNamespace(is_visible=lambda: False),
+            )
+
+        def get_by_role(self, _role: str, **_kw: object) -> object:
+            return SimpleNamespace(count=lambda: 0)
+
+    class _PostWaitContext:
+        def __init__(self, page: _LateCheckPage, capture: TBankCapture) -> None:
+            self._page = page
+            self._capture = capture
+
+        @property
+        def pages(self) -> list[_LateCheckPage]:
+            # Flip the page state on the final _current_page() check after the
+            # passive wait has already timed out and saved stabilization_stop_reason.
+            if any(
+                ev.get("event") == "authorization_wait_finished"
+                for ev in self._capture.authorization_diagnostics
+            ):
+                self._page.post_wait_active = True
+            return [self._page]
+
+    real_authorization_state = automated_sync.authorization_state
+
+    def _authorization_state_with_expired(
+        page: object, *, prior_profile: bool
+    ) -> AuthorizationState:
+        if (
+            isinstance(page, _LateCheckPage)
+            and page.post_wait_active
+            and page.late_state is AuthorizationState.EXPIRED
+        ):
+            return AuthorizationState.EXPIRED
+        return real_authorization_state(page, prior_profile=prior_profile)
+
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.authorization_state",
+        _authorization_state_with_expired,
+    )
+
+    cases = (
+        (AuthorizationState.ADDITIONAL_CHECK, "additional_verification_required"),
+        (AuthorizationState.PIN_REQUIRED, "pin_required"),
+        (AuthorizationState.EXPIRED, "session_expired"),
+    )
+    for late_state, expected_reason in cases:
+        capture = TBankCapture()
+        page = _LateCheckPage(late_state=late_state)
+        context = _PostWaitContext(page, capture)
+        run_automated_sync_flow(
+            page,
+            capture,
+            context=context,
+            prior_profile=True,
+            prompt=lambda _m: "",
+            on_stage=lambda _m: None,
+            authorization_policy=AuthorizationPolicy.EXISTING_SESSION_ONLY,
+            authorization_source=AuthorizationSource.SCHEDULED,
+            auth_timeout_seconds=0.02,
+            poll_interval_ms=10,
+        )
+        wait_finished = [
+            ev
+            for ev in capture.authorization_diagnostics
+            if ev.get("event") == "authorization_wait_finished"
+        ]
+        assert len(wait_finished) == 1
+        assert wait_finished[0]["outcome"] == "timeout"
+        assert wait_finished[0]["reason"] == "authorization_not_confirmed"
+        assert page.post_wait_active is True
+        assert capture.stopped is True
+        assert capture._stop_message == expected_reason
+        assert capture.sync_lifecycle.authorization_state == late_state.value
+        summary = capture.summary()
+        assert (
+            classify_sync_result(summary).category
+            is SyncOutcomeCategory.AUTH_ACTION_REQUIRED
+        )
+        assert _scheduled_outcome(summary) == "AUTH_REQUIRED"
+    assert cred_calls[0] == 0

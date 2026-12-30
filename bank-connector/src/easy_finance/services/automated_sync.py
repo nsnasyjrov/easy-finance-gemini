@@ -971,15 +971,18 @@ def run_automated_sync_flow(
         if state is not AuthorizationState.ACTIVE:
             capture.sync_lifecycle.authorization_state = state.value
             capture.sync_lifecycle.authorization_at = datetime.now(UTC)
-            reason = (
-                stabilization_stop_reason
-                if stabilization_stop_reason is not None
-                else (
-                    "authorization_not_confirmed"
-                    if _is_transient_login_url(page)
-                    else _authorization_stop_reason(state)
-                )
-            )
+            if state in {
+                AuthorizationState.PIN_REQUIRED,
+                AuthorizationState.ADDITIONAL_CHECK,
+                AuthorizationState.EXPIRED,
+            }:
+                reason = _authorization_stop_reason(state)
+            elif stabilization_stop_reason is not None:
+                reason = stabilization_stop_reason
+            elif _is_transient_login_url(page):
+                reason = "authorization_not_confirmed"
+            else:
+                reason = _authorization_stop_reason(state)
             capture._stop(reason)
             record_auth_diagnostic(
                 "authorization_missing", state=state, outcome="auth_required",
