@@ -483,6 +483,7 @@ class DesktopApplication:
             self.coordinator, initialize=self.settings.access_control_enabled()
         )
         self.telegram_status_provider = CachedOperationalStatusProvider()
+        self._last_scheduler_event: tuple[str, str | None] | None = None
         self.scheduler = AutonomousSyncScheduler(
             sync_action=self._scheduled_sync,
             access_allowed=self._scheduler_access_allowed,
@@ -569,7 +570,6 @@ class DesktopApplication:
         self._access_warning_sent_for: str | None = None
         self._access_expiry_sent_for: str | None = None
         self._overview_pause_button: ttk.Button | None = None
-        self._last_scheduler_event: tuple[str, str | None] | None = None
         self._progress_label: ttk.Label | None = None
         self._progress_bar: ttk.Progressbar | None = None
         self._sync_result: dict[str, object] | None = None
@@ -633,7 +633,7 @@ class DesktopApplication:
         except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
             pass
         key = (status.state, status.reason)
-        if status.reason is not None and key != self._last_scheduler_event:
+        if status.reason is not None and key != getattr(self, "_last_scheduler_event", None):
             try:
                 self.coordinator.activity_record(
                     "scheduled_skipped", "scheduled", "skipped", reason=status.reason

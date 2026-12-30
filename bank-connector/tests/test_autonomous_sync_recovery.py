@@ -1326,3 +1326,46 @@ def test_32_r4_mark_credential_entry_started_fails_closed_on_missing_or_mismatch
     state = coordinator.status(last_sync_at=None)
     assert state["credential_entry_in_progress"] is True
     assert state["credential_entry_run_id"] == active_run_id
+
+
+def test_33_desktop_init_succeeds_with_persisted_auth_required_degraded_and_barrier(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.desktop.app import DesktopApplication
+
+    for persisted_state, persisted_reason, browser_blocked in (
+        ("AUTH_REQUIRED", "auth_required", False),
+        ("degraded", "invalid_response", False),
+        ("blocked", "context_close_failed", True),
+    ):
+        data_dir = tmp_path / f"case-{persisted_state}"
+        data_dir.mkdir()
+        db_path = data_dir / "finance.sqlite3"
+        coord = LocalSyncCoordinator(data_dir / "desktop-sync-state.json", cooldown_seconds=1)
+        if browser_blocked:
+            assert coord.begin_cli_browser_session() is True
+            coord.finish_manual_refresh(
+                _failed_capture(browser_session_state="close_failed"), failed=True
+            )
+        else:
+            coord.set_scheduler(
+                persisted_state, 1_800_000_000.0, persisted_reason, consecutive_failures=2
+            )
+
+        monkeypatch.setattr("easy_finance.desktop.app.database_path", lambda p=db_path: p)
+        monkeypatch.setattr(
+            "easy_finance.desktop.sync_coordinator.is_app_firefox_profile_active",
+            lambda: True,
+        )
+        fake_root = SimpleNamespace(withdraw=lambda: None)
+        app = DesktopApplication(fake_root)  # type: ignore[arg-type]
+        try:
+            snap = app.scheduler.snapshot()
+            assert snap.state == ("blocked" if browser_blocked else persisted_state)
+            assert snap.last_reason == (
+                "context_close_failed" if browser_blocked else persisted_reason
+            )
+        finally:
+            app.scheduler.close()
