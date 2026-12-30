@@ -30,7 +30,7 @@ ACCOUNTS_PATH = "/api/common/v1/accounts_light_ib"
 OPERATIONS_PATH = "/mybank/api/operations/timeline/public/legacy/v1/operations"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_JSON_DEPTH = 32
-MAX_JSON_NODES = 50_000
+MAX_JSON_NODES = 150_000
 _COLLECTION_KEYS = {
     "operations": {"operations", "operationlist", "transactions", "items"},
 }

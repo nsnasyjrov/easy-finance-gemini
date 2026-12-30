@@ -1872,7 +1872,7 @@ def test_39_r6_invalid_json_split_categories_with_safe_metadata(tmp_path: Path) 
     from easy_finance.storage.acquisition_journal import AcquisitionJournal
 
     # Existing limits are unchanged by R6.
-    assert MAX_JSON_NODES == 50_000
+    assert MAX_JSON_NODES == 150_000
     assert MAX_JSON_DEPTH == 32
 
     secret = "synthetic-secret-key-9137"
@@ -1989,3 +1989,122 @@ def test_40_r6_node_limit_flows_through_capture_to_state(tmp_path: Path) -> None
         ev["reason"] == "validation_json_node_limit"
         for ev in coordinator.activity_events(limit=10)
     )
+
+def _r7_ops_body(*, filler_nodes: int = 0, hasmore: bool = False) -> bytes:
+    import json
+
+    row = {
+        "id": "op-r7-1", "operationId": "op-r7-1", "accountId": "acc-r7",
+        "operationDate": "2026-12-30T14:22:00+03:00",
+        "amount": {"amount": 100.5, "currency": "RUB"},
+        "direction": "OUT", "status": "COMPLETED", "description": "Synthetic shop",
+    }
+    doc: dict[str, object] = {"hasMore": hasmore, "payload": [row]}
+    if filler_nodes:
+        doc["filler"] = [0] * filler_nodes
+    return json.dumps(doc).encode("utf-8")
+
+
+def test_41_r7_node_limit_150k_boundaries_and_preserved_checks() -> None:
+    import json
+
+    import pytest
+
+    from easy_finance.services.tbank_capture import (
+        MAX_JSON_DEPTH,
+        MAX_JSON_NODES,
+        MAX_RESPONSE_BYTES,
+        CapturePayloadError,
+        ResponseDiagnostics,
+        _decode_response,
+    )
+
+    assert MAX_JSON_NODES == 150_000
+    assert MAX_JSON_DEPTH == 32
+    assert MAX_RESPONSE_BYTES == 2 * 1024 * 1024
+
+    def decode(body: bytes) -> ResponseDiagnostics:
+        diag = ResponseDiagnostics(endpoint="operations", http_status=200, content_type="x")
+        _decode_response(body, diag)
+        return diag
+
+    def failing(body: bytes) -> tuple[str, ResponseDiagnostics]:
+        diag = ResponseDiagnostics(endpoint="operations", http_status=200, content_type="x")
+        with pytest.raises(CapturePayloadError) as excinfo:
+            _decode_response(body, diag)
+        return excinfo.value.category, diag
+
+    # {"payload":[0,...]} has 2 container nodes plus one node per element.
+    def nodes_body(total: int) -> bytes:
+        return b'{"payload":' + json.dumps([0] * (total - 2)).encode() + b"}"
+
+    # 60 000 nodes: valid, full count recorded without a second traversal.
+    diag = decode(nodes_body(60_000))
+    assert diag.json_nodes_processed == 60_000
+    assert diag.validation_error_category is None
+
+    # Exactly 150 000 nodes pass; 150 001 is rejected and stops at 150 001.
+    assert decode(nodes_body(150_000)).json_nodes_processed == 150_000
+    category, diag = failing(nodes_body(150_001))
+    assert category == "json_node_limit"
+    assert diag.json_nodes_processed == 150_001
+    assert diag.root_json_type == "object"
+
+    # Other checks are unchanged.
+    category, _ = failing(b"x" * (MAX_RESPONSE_BYTES + 1))
+    assert category == "response_size_limit"
+    category, diag = failing(
+        b'{"payload":' + b"[" * (MAX_JSON_DEPTH + 2) + b"]" * (MAX_JSON_DEPTH + 2) + b"}"
+    )
+    assert category == "json_depth_limit"
+    assert failing(b'{"a":1,"a":2}')[0] == "duplicate_json_key"
+    assert failing(b'{"a":NaN}')[0] == "invalid_json_constant"
+    assert failing(b'{"a":')[0] == "json_decode_error"
+    assert failing(json.dumps({"k" * 1025: 1}).encode())[0] == "json_tree_invalid"
+    assert failing(b"[1,2]")[0] == "unexpected_root_shape"
+
+
+def test_42_r7_large_valid_operations_response_imports_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.services.tbank_capture import (
+        ACCOUNTS_PATH,
+        OPERATIONS_PATH,
+        TBankCapture,
+    )
+    from easy_finance.storage.repository import SQLiteRepository
+    from easy_finance.storage.sync import persist_capture
+
+    account_body = (
+        b'{"payload":[{"id":"acc-r7","name":"Synthetic","accountType":"DEBIT",'
+        b'"currency":{"code":"RUB"},"availableBalance":{"amount":1}}]}'
+    )
+
+    def respond(capture: TBankCapture, path: str, body: bytes) -> None:
+        capture.on_response(
+            SimpleNamespace(
+                request=SimpleNamespace(method="GET"),
+                url=f"https://www.tbank.ru{path}",
+                status=200,
+                headers={"content-type": "application/json"},
+                body=lambda: body,
+            )
+        )
+
+    repo = SQLiteRepository(tmp_path / "finance.sqlite3")
+    # 60 000 filler nodes exceeded the old 50 000 limit and now pass.
+    ops_body = _r7_ops_body(filler_nodes=60_000)
+    for _ in range(2):
+        capture = TBankCapture()
+        respond(capture, ACCOUNTS_PATH, account_body)
+        respond(capture, OPERATIONS_PATH, ops_body)
+        assert capture.stopped is False
+        diag = capture.operation_response_diagnostics
+        assert diag is not None
+        assert diag.validation_error_category is None
+        assert diag.json_nodes_processed is not None and diag.json_nodes_processed > 60_000
+        assert capture.operations_status.status == "success"
+        persist_capture(repo, capture, component="desktop")
+        assert repo.count_transactions() == 1  # re-import creates no duplicate
