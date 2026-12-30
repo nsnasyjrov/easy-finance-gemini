@@ -34,9 +34,24 @@ _REJECTIONS = {
     "invalid_count_field", "invalid_operation_row", "conflicting_duplicate_operation",
 }
 _STATUSES = {"success", "partial", "failed", "not_captured", "session_expired", "access_denied"}
+_ROOT_JSON_TYPES = frozenset({"object", "array", "string", "number", "boolean", "null"})
+
+
+def _optional_count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return min(value, 1_000_000_000)
+
+
 SAFE_VALIDATION_ERROR_CATEGORIES = frozenset({
     "response_size_limit",
     "invalid_json",
+    "json_decode_error",
+    "duplicate_json_key",
+    "invalid_json_constant",
+    "json_depth_limit",
+    "json_node_limit",
+    "json_tree_invalid",
     "unexpected_root_shape",
     "ambiguous_field",
     "invalid_money_field",
@@ -199,6 +214,9 @@ class AcquisitionJournal:
         rows_rejected: int, rejections: dict[str, int],
         persistence: str, identity_conflicts: int = 0,
         validation_error_category: str | None = None,
+        body_size_bytes: int | None = None,
+        root_json_type: str | None = None,
+        json_nodes_processed: int | None = None,
     ) -> bool:
         if dataset not in {"accounts", "operations"}:
             return False
@@ -231,6 +249,11 @@ class AcquisitionJournal:
             "rows_rejected": _count(rows_rejected),
             "identity_conflicts": _count(identity_conflicts),
             "validation_error_category": safe_validation_category,
+            "body_size_bytes": _optional_count(body_size_bytes),
+            "root_json_type": (
+                root_json_type if root_json_type in _ROOT_JSON_TYPES else None
+            ),
+            "json_nodes_processed": _optional_count(json_nodes_processed),
             "rejections": {
                 key: _count(value) for key, value in rejections.items() if key in _REJECTIONS
             },

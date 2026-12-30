@@ -188,6 +188,7 @@ class ResponseDiagnostics:
     known_field_shapes: dict[str, str] | None = None
     conflicting_field_paths: dict[str, int] | None = None
     validation_error_category: str | None = None
+    json_nodes_processed: int | None = None
 
 
 class CapturePayloadError(ValueError):
@@ -203,41 +204,62 @@ def _normalise_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.casefold())
 
 
+class _InvalidJsonConstant(ValueError):
+    """Marker only; never carries response content."""
+
+
+class _DuplicateJsonKey(ValueError):
+    """Marker only; never carries response content."""
+
+
+class _JsonTreeError(Exception):
+    """Tree validation failure with a fixed safe category and processed node count."""
+
+    def __init__(self, category: str, nodes: int) -> None:
+        super().__init__(category)
+        self.category = category
+        self.nodes = nodes
+
+
 def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"Invalid JSON constant: {value}")
+    raise _InvalidJsonConstant("invalid_json_constant")
 
 
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("Duplicate JSON key")
+            raise _DuplicateJsonKey("duplicate_json_key")
         result[key] = value
     return result
 
 
-def _validate_tree(value: object) -> None:
+def _validate_tree(value: object) -> int:
+    """Validate structure; return processed node count or raise _JsonTreeError."""
     nodes = 0
 
     def visit(item: object, depth: int) -> None:
         nonlocal nodes
         nodes += 1
-        if depth > MAX_JSON_DEPTH or nodes > MAX_JSON_NODES:
-            raise ValueError("JSON structure is too large")
+        if depth > MAX_JSON_DEPTH:
+            raise _JsonTreeError("json_depth_limit", nodes)
+        if nodes > MAX_JSON_NODES:
+            raise _JsonTreeError("json_node_limit", nodes)
         if isinstance(item, dict):
             for key, child in item.items():
                 if not isinstance(key, str) or len(key) > 1024:
-                    raise ValueError("Invalid JSON key")
+                    raise _JsonTreeError("json_tree_invalid", nodes)
                 visit(child, depth + 1)
         elif isinstance(item, list):
             for child in item:
                 visit(child, depth + 1)
         elif isinstance(item, str) and len(item) > MAX_RESPONSE_BYTES:
-            raise ValueError("JSON string is too large")
+            raise _JsonTreeError("json_tree_invalid", nodes)
         elif item is not None and not isinstance(item, (str, bool, int, Decimal)):
-            raise ValueError("Unsupported JSON value")
+            raise _JsonTreeError("json_tree_invalid", nodes)
 
     visit(value, 0)
+    return nodes
 
 
 def _json_type(value: object) -> str:
@@ -409,9 +431,19 @@ def _decode_response(
                     for label, accepted in _ROOT_DIAGNOSTIC_FIELDS.items()
                     if _normalise_key(key) in accepted
                 }
-        _validate_tree(value)
+        nodes_processed = _validate_tree(value)
+        if diagnostics is not None:
+            diagnostics.json_nodes_processed = nodes_processed
+    except _JsonTreeError as tree_error:
+        if diagnostics is not None:
+            diagnostics.json_nodes_processed = tree_error.nodes
+        raise CapturePayloadError(tree_error.category) from None
+    except _DuplicateJsonKey:
+        raise CapturePayloadError("duplicate_json_key") from None
+    except _InvalidJsonConstant:
+        raise CapturePayloadError("invalid_json_constant") from None
     except (UnicodeDecodeError, json.JSONDecodeError, InvalidOperation, RecursionError, ValueError):
-        raise CapturePayloadError("invalid_json") from None
+        raise CapturePayloadError("json_decode_error") from None
     if not isinstance(value, dict):
         raise CapturePayloadError("unexpected_root_shape")
     if diagnostics is not None:
@@ -437,6 +469,7 @@ def _diagnostics_summary(value: ResponseDiagnostics | None) -> dict[str, object]
         "content_type": value.content_type,
         "body_size_bytes": value.body_size_bytes,
         "root_json_type": value.root_json_type,
+        "json_nodes_processed": value.json_nodes_processed,
         "root_known_fields": value.root_known_fields,
         "known_field_types": (
             value.account_known_field_types

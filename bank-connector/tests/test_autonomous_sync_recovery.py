@@ -1852,3 +1852,140 @@ def test_38_r5_existing_session_only_final_confirmed_state_overrides_wait_timeou
         )
         assert _scheduled_outcome(summary) == "AUTH_REQUIRED"
     assert cred_calls[0] == 0
+
+
+def test_39_r6_invalid_json_split_categories_with_safe_metadata(tmp_path: Path) -> None:
+    import json
+    from uuid import uuid4
+
+    import pytest
+
+    from easy_finance.services import tbank_capture
+    from easy_finance.services.tbank_capture import (
+        MAX_JSON_DEPTH,
+        MAX_JSON_NODES,
+        CapturePayloadError,
+        ResponseDiagnostics,
+        _decode_response,
+        _diagnostics_summary,
+    )
+    from easy_finance.storage.acquisition_journal import AcquisitionJournal
+
+    # Existing limits are unchanged by R6.
+    assert MAX_JSON_NODES == 50_000
+    assert MAX_JSON_DEPTH == 32
+
+    secret = "synthetic-secret-key-9137"
+    cases: list[tuple[str, bytes, str | None, bool]] = [
+        # (expected category, body, expected root type, nodes expected)
+        ("json_decode_error", b'{"' + secret.encode() + b'": ', None, False),
+        ("json_decode_error", b"\xff\xfe" + secret.encode(), None, False),
+        ("duplicate_json_key", b'{"' + secret.encode() + b'":1,"' + secret.encode() + b'":2}',
+         None, False),
+        ("invalid_json_constant", b'{"' + secret.encode() + b'":NaN}', None, False),
+        ("json_depth_limit", b"[" * (MAX_JSON_DEPTH + 2) + b"]" * (MAX_JSON_DEPTH + 2),
+         "array", True),
+        ("json_node_limit", b'{"payload":' + json.dumps([0] * MAX_JSON_NODES).encode() + b"}",
+         "object", True),
+        ("json_tree_invalid", json.dumps({"k" * 1025: 1}).encode(), "object", True),
+    ]
+    for category, body, root_type, has_nodes in cases:
+        diag = ResponseDiagnostics(endpoint="operations", http_status=200, content_type="x")
+        with pytest.raises(CapturePayloadError) as excinfo:
+            _decode_response(body, diag)
+        assert excinfo.value.category == category, (category, excinfo.value.category)
+        assert diag.body_size_bytes == len(body)
+        assert diag.root_json_type == root_type
+        assert (diag.json_nodes_processed is not None) is has_nodes
+        diag.validation_error_category = category
+        rendered = json.dumps(_diagnostics_summary(diag))
+        assert secret not in rendered
+        assert "k" * 1025 not in rendered
+        assert category in rendered
+
+    # Valid JSON at the depth limit still passes; node count is recorded.
+    diag = ResponseDiagnostics(endpoint="operations", http_status=200, content_type="x")
+    # Root must be an object for acceptance; wrap array under payload within depth limit.
+    ok_body = b'{"payload":' + b"[" * (MAX_JSON_DEPTH - 2) + b"]" * (MAX_JSON_DEPTH - 2) + b"}"
+    assert isinstance(_decode_response(ok_body, diag), dict)
+    assert diag.json_nodes_processed == 1 + (MAX_JSON_DEPTH - 2)
+    assert diag.root_json_type == "object"
+
+    # Node-limit boundary: node count stops at limit + 1, synthetic valid JSON.
+    diag = ResponseDiagnostics(endpoint="operations", http_status=200, content_type="x")
+    body = b'{"payload":' + json.dumps([0] * MAX_JSON_NODES).encode() + b"}"
+    with pytest.raises(CapturePayloadError):
+        _decode_response(body, diag)
+    assert diag.json_nodes_processed == MAX_JSON_NODES + 1
+    assert diag.root_json_type == "object"
+    assert tbank_capture.MAX_JSON_NODES == MAX_JSON_NODES
+
+    # Journal persists only allowlisted category and structural metadata.
+    journal = AcquisitionJournal(tmp_path / "logs-r6")
+    assert journal.record(
+        run_id=uuid4(), component="desktop", dataset="operations", received_at=None,
+        build_id="easy-finance-0123456789abcdef", status="failed", shapes=None,
+        rows_received=0, rows_parsed=0, rows_rejected=0, rejections={},
+        persistence="saved", validation_error_category="json_node_limit",
+        body_size_bytes=len(body), root_json_type="object",
+        json_nodes_processed=MAX_JSON_NODES + 1,
+    )
+    assert journal.record(
+        run_id=uuid4(), component="desktop", dataset="operations", received_at=None,
+        build_id="easy-finance-0123456789abcdef", status="failed", shapes=None,
+        rows_received=0, rows_parsed=0, rows_rejected=0, rejections={},
+        persistence="saved", validation_error_category="json_node_limit",
+        body_size_bytes=-5, root_json_type=secret, json_nodes_processed=True,  # type: ignore[arg-type]
+    )
+    lines = (tmp_path / "logs-r6" / "acquisition.jsonl").read_text(
+        encoding="utf-8"
+    ).splitlines()
+    first, second = (json.loads(line) for line in lines)
+    assert first["validation_error_category"] == "json_node_limit"
+    assert first["body_size_bytes"] == len(body)
+    assert first["root_json_type"] == "object"
+    assert first["json_nodes_processed"] == MAX_JSON_NODES + 1
+    assert second["body_size_bytes"] is None
+    assert second["root_json_type"] is None
+    assert second["json_nodes_processed"] is None
+    assert secret not in "".join(lines)
+
+
+def test_40_r6_node_limit_flows_through_capture_to_state(tmp_path: Path) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from easy_finance.services.tbank_capture import MAX_JSON_NODES, OPERATIONS_PATH, TBankCapture
+
+    body = b'{"payload":' + json.dumps([0] * MAX_JSON_NODES).encode() + b"}"
+    capture = TBankCapture()
+    capture.on_response(
+        SimpleNamespace(
+            request=SimpleNamespace(method="GET"),
+            url=f"https://www.tbank.ru{OPERATIONS_PATH}",
+            status=200,
+            headers={"content-type": "application/json"},
+            body=lambda: body,
+        )
+    )
+    assert capture.stopped is True
+    assert capture._stop_message == "invalid_response"
+    diag = capture.operation_response_diagnostics
+    assert diag is not None
+    assert diag.validation_error_category == "json_node_limit"
+    assert diag.json_nodes_processed == MAX_JSON_NODES + 1
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    coordinator.finish_manual_refresh(
+        {
+            "stop_reason": "invalid_response",
+            "validation_diagnostics": {"operations": "json_node_limit"},
+        },
+        failed=True,
+    )
+    assert coordinator.status(last_sync_at=None)["last_sync_validation_diagnostics"] == {
+        "operations": "json_node_limit"
+    }
+    assert any(
+        ev["reason"] == "validation_json_node_limit"
+        for ev in coordinator.activity_events(limit=10)
+    )

@@ -626,7 +626,7 @@ def test_malformed_json_diagnostics_do_not_include_body_or_url() -> None:
     summary = capture.summary()
     diagnostic = summary["response_diagnostics"]["accounts"]
     assert diagnostic["root_json_type"] is None
-    assert diagnostic["validation_error_category"] == "invalid_json"
+    assert diagnostic["validation_error_category"] == "json_decode_error"
     assert diagnostic["body_size_bytes"] == len(b"synthetic-private-response")
     rendered = json.dumps(summary, ensure_ascii=False)
     assert "synthetic-private-response" not in rendered

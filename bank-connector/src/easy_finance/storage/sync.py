@@ -166,6 +166,11 @@ def _record_acquisition(
                 validation_error_category=(
                     diagnostic.validation_error_category if diagnostic else None
                 ),
+                body_size_bytes=diagnostic.body_size_bytes if diagnostic else None,
+                root_json_type=diagnostic.root_json_type if diagnostic else None,
+                json_nodes_processed=(
+                    diagnostic.json_nodes_processed if diagnostic else None
+                ),
             )
     except Exception:
         # Do not log exception text: paths and external data may be sensitive.
