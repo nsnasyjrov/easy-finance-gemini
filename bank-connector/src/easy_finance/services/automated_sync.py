@@ -647,6 +647,7 @@ def run_automated_sync_flow(
     authorization_policy: AuthorizationPolicy = AuthorizationPolicy.BOUNDED_INTERACTIVE_WAIT,
     authorization_source: AuthorizationSource = AuthorizationSource.CLI,
     on_credential_entry_start: Callable[[], None] | None = None,
+    on_credential_entry_confirmed: Callable[[], object] | None = None,
 ) -> None:
     """Wait for a person to authenticate, then visit read-only UI sections once."""
     diagnostic_started = perf_counter()
@@ -997,6 +998,12 @@ def run_automated_sync_flow(
     record_auth_diagnostic("authorization_confirmed", state=state, outcome="authenticated")
     record_auth_diagnostic("check_finished", state=state, outcome="authenticated")
     capture.record_stage_event("AUTHORIZED_UI_DETECTED")
+    if on_credential_entry_confirmed is not None:
+        try:
+            on_credential_entry_confirmed()
+        except Exception:
+            # Keep the conservative persisted guard intact if confirmation cannot be saved.
+            pass
     deferred_failure: str | None = None
     # Operations is the required post-authentication route. Accounts may have a
     # partial/background response or a navigation ambiguity; neither is allowed

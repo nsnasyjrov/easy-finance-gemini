@@ -2015,6 +2015,16 @@ class DesktopApplication:
                 saved.update(persist_capture(repository, capture, component="desktop"))
 
             background = uses_background_browser(authorization_policy, authorization_source)
+            active_run_id: str | None = None
+            try:
+                active_state = self.coordinator.status(last_sync_at=None)
+                raw_run_id = active_state.get("current_run_id")
+                if isinstance(raw_run_id, str) and raw_run_id:
+                    active_run_id = raw_run_id
+            except (CoordinatorBusy, CoordinatorStateUnavailable, OSError):
+                active_run_id = None
+            mark_started = getattr(self.coordinator, "mark_credential_entry_started", None)
+            mark_confirmed = getattr(self.coordinator, "mark_credential_entry_confirmed", None)
             summary = capture_with_browser(
                 prompt=_desktop_sync_prompt,
                 on_notice=None if background else lambda message: self._on_ui(
@@ -2024,8 +2034,15 @@ class DesktopApplication:
                 automated=True,
                 authorization_policy=authorization_policy,
                 authorization_source=authorization_source,
-                on_credential_entry_start=getattr(
-                    self.coordinator, "mark_credential_entry_started", None
+                on_credential_entry_start=(
+                    (lambda: mark_started(run_id=active_run_id))
+                    if callable(mark_started)
+                    else None
+                ),
+                on_credential_entry_confirmed=(
+                    (lambda: mark_confirmed(run_id=active_run_id))
+                    if callable(mark_confirmed)
+                    else None
                 ),
             )
             result = {

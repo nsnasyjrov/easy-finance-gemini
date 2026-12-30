@@ -683,6 +683,8 @@ class LocalSyncCoordinator:
                 "request_source": "local_cli",
                 "sync_state": "running",
                 "credential_entry_in_progress": False,
+                "credential_entry_run_id": None,
+                "credential_entry_confirmed_run_id": None,
                 "last_attempt_at": datetime.fromtimestamp(self._clock(), UTC).isoformat(),
                 "sync_started_at": datetime.fromtimestamp(self._clock(), UTC).isoformat(),
                 "sync_duration_seconds": None,
@@ -692,14 +694,41 @@ class LocalSyncCoordinator:
         self._record_activity("sync_started", "local_cli", "started")
         return True
 
-    def mark_credential_entry_started(self) -> None:
+    def mark_credential_entry_started(self, *, run_id: str | None = None) -> None:
         """Persist that automated credential entry has begun for the active run."""
         with self._locked():
             state = self._read_unlocked()
-            if not bool(state.get("in_progress")):
+            current_run = state.get("current_run_id")
+            if (
+                not bool(state.get("in_progress"))
+                or not isinstance(current_run, str)
+                or not current_run
+            ):
+                return
+            if run_id is not None and run_id != current_run:
                 return
             state["credential_entry_in_progress"] = True
+            state["credential_entry_run_id"] = current_run
+            state["credential_entry_confirmed_run_id"] = None
             self._write_unlocked(state)
+
+    def mark_credential_entry_confirmed(self, *, run_id: str | None = None) -> bool:
+        """Persist confirmed bank authorization bound to the active run ID."""
+        with self._locked():
+            state = self._read_unlocked()
+            current_run = state.get("current_run_id")
+            if (
+                not bool(state.get("in_progress"))
+                or not isinstance(current_run, str)
+                or not current_run
+            ):
+                return False
+            if run_id is not None and run_id != current_run:
+                return False
+            state["credential_entry_in_progress"] = False
+            state["credential_entry_confirmed_run_id"] = current_run
+            self._write_unlocked(state)
+            return True
 
     def set_access_control_enabled(self, enabled: bool) -> None:
         """Serialize policy changes with the final permission check at run start."""
@@ -793,6 +822,8 @@ class LocalSyncCoordinator:
                 "request_source": "scheduled",
                 "sync_state": "running",
                 "credential_entry_in_progress": False,
+                "credential_entry_run_id": None,
+                "credential_entry_confirmed_run_id": None,
                 "last_attempt_at": datetime.fromtimestamp(now, UTC).isoformat(),
                 "sync_started_at": datetime.fromtimestamp(now, UTC).isoformat(),
                 "sync_duration_seconds": None,
@@ -838,6 +869,8 @@ class LocalSyncCoordinator:
                 "last_request_at": now,
                 "sync_state": "running",
                 "credential_entry_in_progress": False,
+                "credential_entry_run_id": None,
+                "credential_entry_confirmed_run_id": None,
                 "last_attempt_at": datetime.fromtimestamp(now, UTC).isoformat(),
                 "sync_started_at": datetime.fromtimestamp(now, UTC).isoformat(),
                 "sync_duration_seconds": None,
@@ -997,8 +1030,27 @@ class LocalSyncCoordinator:
             update_bank_auth_episode(
                 state, result, failed=failed_requested or result_status == "failed"
             )
+            current_run = state.get("current_run_id")
             entry_in_progress = bool(state.get("credential_entry_in_progress"))
+            entry_run_id = state.get("credential_entry_run_id")
+            confirmed_run_id = state.get("credential_entry_confirmed_run_id")
+            entry_started_this_run = bool(
+                entry_in_progress
+                or (
+                    isinstance(current_run, str)
+                    and bool(current_run)
+                    and entry_run_id == current_run
+                )
+            )
+            entry_confirmed_this_run = bool(
+                isinstance(current_run, str)
+                and bool(current_run)
+                and confirmed_run_id == current_run
+                and not entry_in_progress
+            )
             state["credential_entry_in_progress"] = False
+            state["credential_entry_run_id"] = None
+            state["credential_entry_confirmed_run_id"] = None
             state["last_sync_outcome"] = request_status
             if classification.browser_close_failed:
                 state["browser_close_blocked"] = True
@@ -1009,10 +1061,17 @@ class LocalSyncCoordinator:
                 SyncOutcomeCategory.PARTIAL,
             }:
                 state["credential_reentry_blocked"] = False
+            elif classification.category is SyncOutcomeCategory.AUTH_ACTION_REQUIRED:
+                if (
+                    entry_started_this_run
+                    or classification.credential_entry_unconfirmed
+                    or reason in {"invalid_credentials", "additional_verification_required"}
+                ):
+                    state["credential_reentry_blocked"] = True
             elif (
                 classification.credential_entry_unconfirmed
                 or entry_in_progress
-                or reason in {"invalid_credentials", "additional_verification_required"}
+                or (entry_started_this_run and not entry_confirmed_this_run)
             ):
                 state["credential_reentry_blocked"] = True
             bank_sync_id = result.get("bank_sync_id") if result else None
@@ -1087,6 +1146,8 @@ class LocalSyncCoordinator:
             "owner_pid": None,
             "pending_mcp_request": False,
             "credential_entry_in_progress": False,
+            "credential_entry_run_id": None,
+            "credential_entry_confirmed_run_id": None,
             "sync_state": "abandoned_after_process_exit",
             "request_state": "abandoned_after_process_exit",
             "request_completed_at": datetime.now(UTC).isoformat(),
@@ -1139,6 +1200,8 @@ def _empty_state() -> dict[str, object]:
         "last_error_stage": None,
         "manual_authorization_required": False,
         "credential_entry_in_progress": False,
+        "credential_entry_run_id": None,
+        "credential_entry_confirmed_run_id": None,
         "credential_reentry_blocked": False,
         "browser_close_blocked": False,
         "bank_auth_episode": None,

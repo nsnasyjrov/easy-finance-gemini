@@ -53,7 +53,7 @@ _REASONS = {
     "refresh_completed", "refresh_partial", "refresh_failed", "bank_auth_required",
     "user_declined", "request_expired", "handler_success", "handler_error",
     "desktop_not_running", "sync_action_rejected",
-    "sync_blocked", "context_close_failed", "context_closed_verified",
+    "sync_blocked", "context_close_failed", "context_closed_verified", "invalid_response",
     "request_pending",
     "session_owner_exited", "refresh_accepted", "user_approved", "user_extended",
     "user_revoked", "process_restarted", "grant_expired", "state_unavailable",

@@ -1018,3 +1018,216 @@ def test_26_r3_policy_reads_fresh_reentry_guard_after_atomic_reservation(
     app._run_manual_sync = fake_run_manual_sync  # type: ignore[method-assign]
     assert app._scheduled_sync() is True
     assert seen_policies == [AuthorizationPolicy.EXISTING_SESSION_ONLY]
+
+
+def _confirmed_auth_data_failure(
+    *,
+    stop_reason: str,
+    error_code: str,
+    error_stage: str,
+) -> dict[str, object]:
+    result = _failed_capture(
+        stop_reason=stop_reason,
+        error_code=error_code,
+        error_stage=error_stage,
+        authorization_state="authenticated",
+    )
+    result["status"] = "partial"
+    result["accounts_response_received"] = True
+    result["authorization_diagnostics"] = [
+        {"event": "provider_selected", "provider": "t_id_credential_manager"},
+        {
+            "event": "provider_result",
+            "provider": "t_id_credential_manager",
+            "outcome": "authenticated",
+        },
+        {"event": "authorization_confirmed", "state": "active_session", "outcome": "authenticated"},
+    ]
+    result["stage_events"] = [
+        {"name": "AUTHORIZED_UI_DETECTED", "result": "success", "reason": None},
+        {"name": "BROWSER_CONTEXT_CLOSED", "result": "success", "reason": None},
+    ]
+    return result
+
+
+def test_27_r4_confirmed_auth_then_invalid_response_allows_quick_access_retry(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from easy_finance.auth.policy import AuthorizationPolicy
+    from easy_finance.desktop.app import DesktopApplication
+    from easy_finance.desktop.settings import DesktopSettings
+    from easy_finance.desktop.sync_classification import credential_entry_confirmed
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    assert coordinator.begin_scheduled_refresh() is True
+    run_id = str(coordinator.status(last_sync_at=None)["current_run_id"])
+    assert run_id
+
+    coordinator.mark_credential_entry_started(run_id=run_id)
+    # Wrong run_id must be ignored.
+    assert coordinator.mark_credential_entry_confirmed(run_id="wrong-run-id") is False
+    assert coordinator.status(last_sync_at=None)["credential_entry_in_progress"] is True
+    # Matching active run_id persists confirmation.
+    assert coordinator.mark_credential_entry_confirmed(run_id=run_id) is True
+    assert coordinator.status(last_sync_at=None)["credential_entry_in_progress"] is False
+    assert coordinator.status(last_sync_at=None)["credential_entry_confirmed_run_id"] == run_id
+
+    invalid_res = _confirmed_auth_data_failure(
+        stop_reason="invalid_response",
+        error_code="invalid_response",
+        error_stage="accounts_navigation",
+    )
+    assert credential_entry_confirmed(invalid_res) is True
+    classified = classify_sync_result(invalid_res, failed=True)
+    assert classified.category is SyncOutcomeCategory.TRANSIENT_TECHNICAL
+    assert classified.credential_entry_unconfirmed is False
+    assert _scheduled_outcome(invalid_res) == "RETRY_TRANSIENT:invalid_response"
+
+    coordinator.finish_manual_refresh(invalid_res, failed=True)
+    assert coordinator.status(last_sync_at=None)["credential_reentry_blocked"] is False
+
+    # Activity journal preserves invalid_response reason.
+    coordinator.activity_record(
+        "scheduled_skipped", "scheduled", "skipped", reason="invalid_response"
+    )
+    assert coordinator.activity_events(limit=5)[0]["reason"] == "invalid_response"
+
+    # Next 5-minute automatic retry uses BANK_SUPPORTED_QUICK_ACCESS, not EXISTING_SESSION_ONLY.
+    seen_policies: list[AuthorizationPolicy] = []
+    app = DesktopApplication.__new__(DesktopApplication)
+    app.coordinator = coordinator
+    app.settings = SimpleNamespace(access_control_enabled=lambda: False)
+    app._sync_result = None
+
+    def fake_run_manual_sync(
+        *,
+        authorization_policy: AuthorizationPolicy,
+        authorization_source: object,
+        expected_grant_id: str = "",
+    ) -> None:
+        seen_policies.append(authorization_policy)
+        app._sync_result = _success_capture()
+        coordinator.finish_manual_refresh(app._sync_result, failed=False)
+
+    app._run_manual_sync = fake_run_manual_sync  # type: ignore[method-assign]
+    assert app._scheduled_sync() is True
+    assert seen_policies == [AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS]
+
+
+def test_28_r4_confirmed_auth_then_operations_timeout_allows_retry(tmp_path: Path) -> None:
+    from easy_finance.desktop.settings import DesktopSettings
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    assert coordinator.begin_scheduled_refresh() is True
+    run_id = str(coordinator.status(last_sync_at=None)["current_run_id"])
+    coordinator.mark_credential_entry_started(run_id=run_id)
+    assert coordinator.mark_credential_entry_confirmed(run_id=run_id) is True
+
+    timeout_res = _confirmed_auth_data_failure(
+        stop_reason="operations_response_timeout",
+        error_code="operations_response_timeout",
+        error_stage="operations_response_wait",
+    )
+    classified = classify_sync_result(timeout_res, failed=True)
+    assert classified.category is SyncOutcomeCategory.TRANSIENT_TECHNICAL
+    assert classified.credential_entry_unconfirmed is False
+    assert _scheduled_outcome(timeout_res) == "RETRY_TRANSIENT:operations_response_timeout"
+
+    coordinator.finish_manual_refresh(timeout_res, failed=True)
+    assert coordinator.status(last_sync_at=None)["credential_reentry_blocked"] is False
+
+
+def test_29_r4_crash_before_auth_confirmation_keeps_reentry_blocked(tmp_path: Path) -> None:
+    import json
+
+    from easy_finance.desktop.settings import DesktopSettings
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    state_path = tmp_path / "state.json"
+    coordinator = LocalSyncCoordinator(state_path, cooldown_seconds=1)
+    assert coordinator.begin_scheduled_refresh() is True
+    run_id = str(coordinator.status(last_sync_at=None)["current_run_id"])
+    coordinator.mark_credential_entry_started(run_id=run_id)
+
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    raw["owner_pid"] = 999_999_999
+    state_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    state = coordinator.status(last_sync_at=None)
+    assert state["sync_state"] == "abandoned_after_process_exit"
+    assert state["credential_reentry_blocked"] is True
+    assert state["credential_entry_in_progress"] is False
+    assert state["credential_entry_run_id"] is None
+
+
+def test_30_r4_confirmed_auth_followed_by_explicit_bank_reauth_blocks_reentry(
+    tmp_path: Path,
+) -> None:
+    from easy_finance.desktop.settings import DesktopSettings
+    from easy_finance.desktop.sync_classification import credential_entry_confirmed
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    for stop_reason in ("session_expired", "auth_required", "additional_verification_required"):
+        coordinator = LocalSyncCoordinator(
+            tmp_path / f"state-{stop_reason}.json", cooldown_seconds=1
+        )
+        assert coordinator.begin_scheduled_refresh() is True
+        run_id = str(coordinator.status(last_sync_at=None)["current_run_id"])
+        coordinator.mark_credential_entry_started(run_id=run_id)
+        assert coordinator.mark_credential_entry_confirmed(run_id=run_id) is True
+
+        reauth_res = _confirmed_auth_data_failure(
+            stop_reason=stop_reason,
+            error_code=stop_reason,
+            error_stage="operations_navigation",
+        )
+        assert credential_entry_confirmed(reauth_res) is False
+        assert _scheduled_outcome(reauth_res) == "AUTH_REQUIRED"
+
+        coordinator.finish_manual_refresh(reauth_res, failed=True)
+        state = coordinator.status(last_sync_at=None)
+        assert state["manual_authorization_required"] is True
+        assert state["credential_reentry_blocked"] is True
+
+
+def test_31_r4_confirmation_marker_persist_failure_keeps_conservative_guard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from easy_finance.desktop.settings import DesktopSettings
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+    assert coordinator.begin_scheduled_refresh() is True
+    run_id = str(coordinator.status(last_sync_at=None)["current_run_id"])
+    coordinator.mark_credential_entry_started(run_id=run_id)
+
+    # Simulate write failure while attempting to persist the confirmation marker.
+    real_write = coordinator._write_unlocked
+    monkeypatch.setattr(
+        coordinator,
+        "_write_unlocked",
+        lambda _s: (_ for _ in ()).throw(OSError("disk unavailable")),
+    )
+    try:
+        coordinator.mark_credential_entry_confirmed(run_id=run_id)
+    except OSError:
+        pass
+    monkeypatch.setattr(coordinator, "_write_unlocked", real_write)
+
+    # Guard remains conservative on disk (in_progress still True, no confirmed_run_id).
+    mid_state = coordinator.status(last_sync_at=None)
+    assert mid_state["credential_entry_in_progress"] is True
+    assert mid_state["credential_entry_confirmed_run_id"] is None
+
+    # Subsequent data failure must keep credential_reentry_blocked = True conservatively.
+    invalid_res = _confirmed_auth_data_failure(
+        stop_reason="invalid_response",
+        error_code="invalid_response",
+        error_stage="accounts_navigation",
+    )
+    coordinator.finish_manual_refresh(invalid_res, failed=True)
+    assert coordinator.status(last_sync_at=None)["credential_reentry_blocked"] is True

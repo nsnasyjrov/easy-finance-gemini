@@ -175,6 +175,43 @@ def credential_entry_attempted(result: dict[str, object] | None) -> bool:
     return False
 
 
+def credential_entry_confirmed(result: dict[str, object] | None) -> bool:
+    """True only when active bank authorization was confirmed after credential entry."""
+    if not result:
+        return False
+    stop_reason = result.get("stop_reason")
+    error_code = result.get("last_error_code")
+    if (
+        isinstance(stop_reason, str)
+        and (stop_reason in CONFIRMED_AUTH_ACTION_REASONS or stop_reason in UNCERTAIN_AUTH_REASONS)
+    ) or (
+        isinstance(error_code, str)
+        and (error_code in CONFIRMED_AUTH_ACTION_REASONS or error_code in UNCERTAIN_AUTH_REASONS)
+    ):
+        return False
+    lifecycle = _lifecycle_dict(result)
+    if lifecycle.get("authorization_state") != "authenticated":
+        return False
+    diagnostics = result.get("authorization_diagnostics")
+    stage_events = result.get("stage_events")
+    if diagnostics is not None or stage_events is not None:
+        has_confirmed_diag = isinstance(diagnostics, list) and any(
+            isinstance(ev, dict)
+            and ev.get("event") == "authorization_confirmed"
+            and ev.get("outcome") == "authenticated"
+            for ev in diagnostics
+        )
+        has_authorized_ui_event = isinstance(stage_events, list) and any(
+            isinstance(ev, dict)
+            and ev.get("name") == "AUTHORIZED_UI_DETECTED"
+            and ev.get("result") in (None, "success")
+            for ev in stage_events
+        )
+        if not (has_confirmed_diag or has_authorized_ui_event):
+            return False
+    return True
+
+
 def _lifecycle_dict(result: dict[str, object] | None) -> dict[str, object]:
     if not result:
         return {}
@@ -248,6 +285,7 @@ def classify_sync_result(
     financial_data_saved = persistence_saved and bank_response
     failure_record_saved = persistence_saved and not bank_response
     entry_attempted = credential_entry_attempted(result)
+    entry_unconfirmed = entry_attempted and not credential_entry_confirmed(result)
 
     if browser_close_failed:
         return SyncClassification(
@@ -260,7 +298,7 @@ def classify_sync_result(
             financial_data_saved=financial_data_saved,
             failure_record_saved=failure_record_saved,
             scheduler_ready=False,
-            credential_entry_unconfirmed=entry_attempted,
+            credential_entry_unconfirmed=entry_unconfirmed,
         )
 
     if error_code == "sqlite_commit_failed" or stop_code == "sqlite_commit_failed":
@@ -274,7 +312,7 @@ def classify_sync_result(
             financial_data_saved=False,
             failure_record_saved=False,
             scheduler_ready=False,
-            credential_entry_unconfirmed=entry_attempted,
+            credential_entry_unconfirmed=entry_unconfirmed,
         )
 
     if stop_code in LOCAL_ACCESS_REASONS or error_code in LOCAL_ACCESS_REASONS:
@@ -288,7 +326,7 @@ def classify_sync_result(
             financial_data_saved=financial_data_saved,
             failure_record_saved=failure_record_saved,
             scheduler_ready=False,
-            credential_entry_unconfirmed=entry_attempted,
+            credential_entry_unconfirmed=entry_unconfirmed,
         )
 
     if stop_code in CONFIRMED_AUTH_ACTION_REASONS or error_code in CONFIRMED_AUTH_ACTION_REASONS:
@@ -307,7 +345,7 @@ def classify_sync_result(
             financial_data_saved=financial_data_saved,
             failure_record_saved=failure_record_saved,
             scheduler_ready=False,
-            credential_entry_unconfirmed=entry_attempted,
+            credential_entry_unconfirmed=entry_unconfirmed,
         )
 
     if confirmed_operations_sync(result):
@@ -342,7 +380,7 @@ def classify_sync_result(
             financial_data_saved=financial_data_saved,
             failure_record_saved=failure_record_saved,
             scheduler_ready=True,
-            credential_entry_unconfirmed=entry_attempted,
+            credential_entry_unconfirmed=entry_unconfirmed,
         )
 
     if error_code in CRITICAL_CODES or stop_code in CRITICAL_CODES:
@@ -357,7 +395,7 @@ def classify_sync_result(
             financial_data_saved=financial_data_saved,
             failure_record_saved=failure_record_saved,
             scheduler_ready=False,
-            credential_entry_unconfirmed=entry_attempted,
+            credential_entry_unconfirmed=entry_unconfirmed,
         )
 
     if error_code in TRANSIENT_TECHNICAL_CODES or stop_code in TRANSIENT_TECHNICAL_CODES:
@@ -371,7 +409,7 @@ def classify_sync_result(
             financial_data_saved=financial_data_saved,
             failure_record_saved=failure_record_saved,
             scheduler_ready=True,
-            credential_entry_unconfirmed=entry_attempted,
+            credential_entry_unconfirmed=entry_unconfirmed,
         )
 
     return SyncClassification(
@@ -384,7 +422,7 @@ def classify_sync_result(
         financial_data_saved=financial_data_saved,
         failure_record_saved=failure_record_saved,
         scheduler_ready=False,
-        credential_entry_unconfirmed=entry_attempted,
+        credential_entry_unconfirmed=entry_unconfirmed,
     )
 
 
