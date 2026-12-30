@@ -646,7 +646,7 @@ def run_automated_sync_flow(
     poll_interval_ms: int = 200,
     authorization_policy: AuthorizationPolicy = AuthorizationPolicy.BOUNDED_INTERACTIVE_WAIT,
     authorization_source: AuthorizationSource = AuthorizationSource.CLI,
-    on_credential_entry_start: Callable[[], None] | None = None,
+    on_credential_entry_start: Callable[[], object] | None = None,
     on_credential_entry_confirmed: Callable[[], object] | None = None,
 ) -> None:
     """Wait for a person to authenticate, then visit read-only UI sections once."""
@@ -819,7 +819,9 @@ def run_automated_sync_flow(
         pin_attempted = True
         if on_credential_entry_start is not None:
             try:
-                on_credential_entry_start()
+                guard_saved = on_credential_entry_start()
+                if guard_saved is False:
+                    raise RuntimeError("credential entry guard not saved")
             except Exception:
                 capture.sync_lifecycle.authorization_state = "auth_required"
                 capture.sync_lifecycle.authorization_at = datetime.now(UTC)

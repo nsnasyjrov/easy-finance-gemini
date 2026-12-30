@@ -2035,12 +2035,12 @@ class DesktopApplication:
                 authorization_policy=authorization_policy,
                 authorization_source=authorization_source,
                 on_credential_entry_start=(
-                    (lambda: mark_started(run_id=active_run_id))
+                    (lambda: mark_started(run_id=active_run_id or ""))
                     if callable(mark_started)
                     else None
                 ),
                 on_credential_entry_confirmed=(
-                    (lambda: mark_confirmed(run_id=active_run_id))
+                    (lambda: mark_confirmed(run_id=active_run_id or ""))
                     if callable(mark_confirmed)
                     else None
                 ),

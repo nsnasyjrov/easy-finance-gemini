@@ -694,8 +694,8 @@ class LocalSyncCoordinator:
         self._record_activity("sync_started", "local_cli", "started")
         return True
 
-    def mark_credential_entry_started(self, *, run_id: str | None = None) -> None:
-        """Persist that automated credential entry has begun for the active run."""
+    def mark_credential_entry_started(self, *, run_id: str | None = None) -> bool:
+        """Persist that automated credential entry has begun for the active run (fail-closed)."""
         with self._locked():
             state = self._read_unlocked()
             current_run = state.get("current_run_id")
@@ -704,13 +704,18 @@ class LocalSyncCoordinator:
                 or not isinstance(current_run, str)
                 or not current_run
             ):
-                return
+                raise CoordinatorStateUnavailable(
+                    "cannot persist credential entry guard without an active sync run"
+                )
             if run_id is not None and run_id != current_run:
-                return
+                raise CoordinatorStateUnavailable(
+                    "cannot persist credential entry guard for a mismatched sync run"
+                )
             state["credential_entry_in_progress"] = True
             state["credential_entry_run_id"] = current_run
             state["credential_entry_confirmed_run_id"] = None
             self._write_unlocked(state)
+            return True
 
     def mark_credential_entry_confirmed(self, *, run_id: str | None = None) -> bool:
         """Persist confirmed bank authorization bound to the active run ID."""

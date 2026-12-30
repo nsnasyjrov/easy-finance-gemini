@@ -1231,3 +1231,98 @@ def test_31_r4_confirmation_marker_persist_failure_keeps_conservative_guard(
     )
     coordinator.finish_manual_refresh(invalid_res, failed=True)
     assert coordinator.status(last_sync_at=None)["credential_reentry_blocked"] is True
+
+
+def test_32_r4_mark_credential_entry_started_fails_closed_on_missing_or_mismatched_run(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    import pytest
+
+    from easy_finance.auth.policy import AuthorizationPolicy, AuthorizationSource
+    from easy_finance.desktop.settings import DesktopSettings
+    from easy_finance.desktop.sync_coordinator import CoordinatorStateUnavailable
+    from easy_finance.services.automated_sync import (
+        AuthorizationState,
+        run_automated_sync_flow,
+    )
+    from easy_finance.services.tbank_capture import TBankCapture
+
+    DesktopSettings(tmp_path / "desktop-settings.json").set_access_control_enabled(False)
+    coordinator = LocalSyncCoordinator(tmp_path / "state.json", cooldown_seconds=1)
+
+    cred_calls = [0]
+
+    class _SpyProvider:
+        failure_code = None
+
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def authenticate(self, _page: object) -> object:
+            cred_calls[0] += 1
+            raise AssertionError("Credential provider must not run without persisted guard")
+
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.CredentialManagerTIdProvider",
+        _SpyProvider,
+    )
+    monkeypatch.setattr(
+        "easy_finance.services.automated_sync.authorization_state",
+        lambda _page, prior_profile=False: AuthorizationState.PIN_REQUIRED,
+    )
+    page = SimpleNamespace(
+        url="https://id.tbank.ru/auth/step",
+        locator=lambda _sel: SimpleNamespace(count=lambda: 4),
+    )
+
+    # 1. No active sync run -> mark_credential_entry_started fails closed and blocks entry.
+    with pytest.raises(CoordinatorStateUnavailable):
+        coordinator.mark_credential_entry_started()
+    capture_no_run = TBankCapture()
+    run_automated_sync_flow(
+        page,
+        capture_no_run,
+        prior_profile=True,
+        prompt=lambda _m: "",
+        on_stage=lambda _m: None,
+        authorization_policy=AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+        authorization_source=AuthorizationSource.SCHEDULED,
+        on_credential_entry_start=coordinator.mark_credential_entry_started,
+    )
+    assert cred_calls[0] == 0
+    assert capture_no_run.stopped is True
+    assert capture_no_run._stop_message == "authentication_provider_error"
+    assert coordinator.status(last_sync_at=None)["credential_entry_in_progress"] is False
+
+    # 2. Active run with mismatched run_id -> fails closed and blocks entry.
+    assert coordinator.begin_scheduled_refresh() is True
+    active_run_id = str(coordinator.status(last_sync_at=None)["current_run_id"])
+    with pytest.raises(CoordinatorStateUnavailable):
+        coordinator.mark_credential_entry_started(run_id="mismatched-run-id")
+    assert coordinator.status(last_sync_at=None)["credential_entry_in_progress"] is False
+
+    capture_mismatch = TBankCapture()
+    run_automated_sync_flow(
+        page,
+        capture_mismatch,
+        prior_profile=True,
+        prompt=lambda _m: "",
+        on_stage=lambda _m: None,
+        authorization_policy=AuthorizationPolicy.BANK_SUPPORTED_QUICK_ACCESS,
+        authorization_source=AuthorizationSource.SCHEDULED,
+        on_credential_entry_start=lambda: coordinator.mark_credential_entry_started(
+            run_id="mismatched-run-id"
+        ),
+    )
+    assert cred_calls[0] == 0
+    assert capture_mismatch.stopped is True
+    assert capture_mismatch._stop_message == "authentication_provider_error"
+    assert coordinator.status(last_sync_at=None)["credential_entry_in_progress"] is False
+
+    # 3. Matching active run_id -> persists guard and returns True.
+    assert coordinator.mark_credential_entry_started(run_id=active_run_id) is True
+    state = coordinator.status(last_sync_at=None)
+    assert state["credential_entry_in_progress"] is True
+    assert state["credential_entry_run_id"] == active_run_id

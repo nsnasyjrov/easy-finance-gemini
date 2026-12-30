@@ -1722,7 +1722,7 @@ def capture_with_browser(
     automated: bool = False,
     authorization_policy: AuthorizationPolicy = AuthorizationPolicy.BOUNDED_INTERACTIVE_WAIT,
     authorization_source: AuthorizationSource = AuthorizationSource.CLI,
-    on_credential_entry_start: Callable[[], None] | None = None,
+    on_credential_entry_start: Callable[[], object] | None = None,
     on_credential_entry_confirmed: Callable[[], object] | None = None,
 ) -> dict[str, Any]:
     """Open the isolated browser and passively observe responses until Enter or a failure."""
